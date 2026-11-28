@@ -1,102 +1,84 @@
-import asyncio
-import datetime
-import importlib.util
-import json
-import os
-import sys
-import time
+"""DailyLimit 3.0 — per-user/group LLM quota plugin (native AstrBot Page).
 
-import astrbot.api.star as star  # type: ignore
-from astrbot.api import AstrBotConfig  # type: ignore
-from astrbot.api.event import (  # type: ignore
+Assembly-only constructor; real work happens in ``initialize()`` (open the
+SQLite store, check migration state, publish the rules snapshot). The old
+Flask server, Redis client and version poller are gone: storage is local
+SQLite under ``data/plugin_data/daily_limit/``, the management UI is the
+host-native plugin Page, and updates come from the framework.
+
+Command surface (all management commands are ADMIN — regression for the
+``/limit set`` permission gap):
+
+- ``/limit_status``, ``/限制帮助`` — everyone (status gated by config + admin)
+- ``/limit`` group: help, set, setgroup, setmode, getmode, exempt, unexempt,
+  priority, unpriority, list_*, messages, skip_patterns, resettime,
+  security, timeperiod, stats, history, trends, trends_api, analytics, top,
+  status, reset, migration, domain, checkupdate, version
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import datetime
+import json
+import time
+from pathlib import Path
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import (
     AstrMessageEvent,
     MessageChain,
     MessageEventResult,
     filter,
 )
-from astrbot.api.event.filter import PermissionType  # type: ignore
-from astrbot.api.platform import MessageType  # type: ignore
-from astrbot.api.provider import ProviderRequest  # type: ignore
+from astrbot.api.event.filter import PermissionType
+from astrbot.api.platform import MessageType
+from astrbot.api.provider import ProviderRequest
+from astrbot.api.star import Context, Star, StarTools
 
-# Web服务器导入
-WebServer = None
-try:
-    # 添加当前目录到Python路径
-    import os
-    import sys
+from .core import migration as migration_mod
+from .core import page as page_mod
+from .core import render
+from .core.actions import ActionError, ConfigActions
+from .core.cycles import parse_reset_time
+from .core.notify import (
+    NotificationThrottle,
+    build_block_notice,
+    notify_admins,
+)
+from .core.quota import EXCEEDED, QuotaService
+from .core.rules import (
+    RulesSnapshot,
+    TimeWindow,
+    build_rules_snapshot,
+    parse_group_mode_lines,
+    parse_id_limit_lines,
+    parse_time_window_lines,
+    serialize_group_mode_lines,
+    serialize_id_limit_lines,
+    serialize_time_window_lines,
+)
+from .core.security import AbuseGuard
+from .core.stats import QueryError, StatsService
+from .core.storage import StorageError, Store
 
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    if current_dir not in sys.path:
-        sys.path.insert(0, current_dir)
-
-    from web_server import WebServer
-except ImportError:
-    # 注意：在模块级别不能使用self，这里只是定义变量
-    WebServer = None
-    # 实际的日志记录将在插件初始化后进行
-
-# 核心模块导入 - 使用 importlib 从特定路径导入，避免与其他插件冲突
-Logger = None
-RedisClient = None
-ConfigManager = None
-ConfigLoader = None
-Limiter = None
-Security = None
-UsageTracker = None
-MessageBuilder = None
-VersionChecker = None
-HelpManager = None
-StatsAnalyzer = None
-TimePeriodManager = None
-WebManager = None
-RedisKeys = None
-SecurityHandler = None
-MessagesHandler = None
-_import_error = None
-
-def _load_core_module(module_name):
-    """从插件的 core 目录加载模块"""
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    core_dir = os.path.join(current_dir, "core")
-    module_path = os.path.join(core_dir, f"{module_name}.py")
-
-    spec = importlib.util.spec_from_file_location(f"astrbot_daily_limit.core.{module_name}", module_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法为 {module_name} 创建模块规范")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[f"astrbot_daily_limit.core.{module_name}"] = module
-    spec.loader.exec_module(module)
-    return module
-
-try:
-    Logger = _load_core_module("logger").Logger
-    RedisClient = _load_core_module("redis_client").RedisClient
-    ConfigManager = _load_core_module("config_manager").ConfigManager
-    ConfigLoader = _load_core_module("config_loader").ConfigLoader
-    Limiter = _load_core_module("limiter").Limiter
-    Security = _load_core_module("security").Security
-    UsageTracker = _load_core_module("usage_tracker").UsageTracker
-    MessageBuilder = _load_core_module("message_builder").MessageBuilder
-    VersionChecker = _load_core_module("version_checker").VersionChecker
-    HelpManager = _load_core_module("help_manager").HelpManager
-    StatsAnalyzer = _load_core_module("stats_analyzer").StatsAnalyzer
-    TimePeriodManager = _load_core_module("time_period_manager").TimePeriodManager
-    WebManager = _load_core_module("web_manager").WebManager
-    RedisKeys = _load_core_module("redis_keys").RedisKeys
-    SecurityHandler = _load_core_module("security_handler").SecurityHandler
-    MessagesHandler = _load_core_module("messages_handler").MessagesHandler
-except Exception as e:
-    _import_error = str(e)
+PLUGIN_NAME = "daily_limit"
+PAGE_HINT = "WebUI → 插件页（/plugin-view/daily_limit/dashboard）"
+REMAINDER_ALERTS = (1, 3, 5)
+_PAGE_LEASE_TIMEOUT = 5.0
 
 
-class DailyLimitPlugin(star.Star):
-    """限制群组成员每日调用大模型的次数"""
+class DailyLimitPlugin(Star):
+    """限制群组成员每日调用大模型的次数（3.0 原生版）。"""
 
-    def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
+    def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.context = context
         self.config = config
-        # AstrBot loads metadata.yaml before constructing the plugin.
+
+        # The host loads metadata before construction; the version is part of
+        # the plugin identity and must be present.
         metadata = next(
             (
                 item
@@ -108,3267 +90,1013 @@ class DailyLimitPlugin(star.Star):
         if metadata is None or not metadata.version:
             raise ValueError("Installed plugin metadata must include a version")
         self.plugin_version = f"v{metadata.version.removeprefix('v')}"
-        self.group_limits = {}  # 群组特定限制 {"group_id": limit_count}
-        self.user_limits = {}  # 用户特定限制 {"user_id": limit_count}
-        self.group_modes = {}  # 群组模式配置 {"group_id": "shared"或"individual"}
-        self.time_period_limits = []  # 时间段限制配置
-        self.usage_records = {}  # 使用记录 {"user_id": {"date": count}}
-        self.skip_patterns = []  # 忽略处理的模式列表
-        self.web_server = None  # Web服务器实例
-        self.web_server_thread = None  # Web服务器线程
 
-        # 版本检查相关变量
-        self.version_check_task = None  # 版本检查异步任务
-        self.last_checked_version = None  # 上次检查的版本号
-        self.last_notified_version = None  # 上次通知的版本号
+        # Assembly only: no I/O, no threads, no network here.
+        self._rules: RulesSnapshot = build_rules_snapshot(
+            config.get("limits", {}), config.get("security", {})
+        )
+        self.store = Store(self._resolve_data_dir() / "dailylimit.sqlite3")
+        self.quota = QuotaService(self.store)
+        self.guard = AbuseGuard(self.store)
+        self.stats = StatsService(store=self.store, rules=self._rules)
+        self.actions = ConfigActions(self)
+        self._notice_throttle = NotificationThrottle()
+        self._exceed_throttle = NotificationThrottle()
+        self._edit_lock = asyncio.Lock()
+        self._maintenance_task: asyncio.Task | None = None
+        self._page_leases = 0
+        self._leases_drained = asyncio.Event()
+        self._leases_drained.set()
+        self.migration_state = migration_mod.STATE_PENDING
+        self.ready = False
 
-        # 安全增强相关变量
-        self.abuse_records = {}  # 异常行为记录 {"user_id": {"timestamp": count}}
-        self.blocked_users = {}  # 被限制的用户 {"user_id": "block_until_timestamp"}
-        self.abuse_stats = {}  # 异常统计 {"user_id": {"total_abuse_count": count, "last_abuse_time": timestamp}}
-        self.zero_usage_notified_users = {}  # 零使用次数提醒记录 {"user_id": last_notified_timestamp}
+        # Fixed Page routes bind to the shared Context, never to this
+        # instance; the dispatcher resolves the live instance per request.
+        page_mod.register_page_routes(context)
 
-        # 初始化核心模块（必须最先初始化，因为其他代码依赖日志）
-        required_modules = [
-            Logger, RedisClient, ConfigManager, ConfigLoader, Limiter, Security,
-            UsageTracker, MessageBuilder, VersionChecker, HelpManager,
-            StatsAnalyzer, TimePeriodManager, WebManager, RedisKeys,
-            SecurityHandler, MessagesHandler
-        ]
-        if any(m is None for m in required_modules):
-            # 核心模块导入失败，无法继续
-            error_msg = f"核心模块导入失败。导入错误: {_import_error}"
-            raise RuntimeError(error_msg)
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
 
-        # 所有核心模块都可用，进行初始化
-        self.logger = Logger(self)
-        self.redis_client = RedisClient(self)
-        self.config_mgr = ConfigManager(self)
-        self.config_loader = ConfigLoader(self)
-        self.limiter = Limiter(self)
-        self.security = Security(self)
-        self.usage_tracker = UsageTracker(self)
-        self.message_builder = MessageBuilder(self)
-        self.version_checker = VersionChecker(self)
-        self.help_manager = HelpManager(self)
-        self.stats_analyzer = StatsAnalyzer(self)
-        self.time_period_mgr = TimePeriodManager(self)
-        self.web_manager = WebManager(self)
-        self.redis_keys = RedisKeys(self)
-        self.security_handler = SecurityHandler(self)
-        self.messages_handler = MessagesHandler(self)
+    def _resolve_data_dir(self) -> Path:
+        """Plugin data dir under the framework-managed ``plugin_data`` root."""
+        data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
+        data_dir.mkdir(parents=True, exist_ok=True)
+        return data_dir
 
-        # 加载群组和用户特定限制（通过ConfigLoader模块）
-        self.config_loader.load_limits_from_config()
-
-        # 将安全模块数据引用到实例变量，保持向后兼容
-        self.abuse_records = self.security.abuse_records
-        self.blocked_users = self.security.blocked_users
-        self.abuse_stats = self.security.abuse_stats
-
-        # 初始化Redis连接
-        self._init_redis()
-
-        # 初始化Web服务器（通过WebManager模块）
-        if WebServer is None:
-            self._log_warning("Web服务器模块导入失败，Web管理界面功能将不可用")
-        else:
-            # 初始化Web服务器
-            self.web_manager.init_web_server()
-            # 同步web_server引用
-            self.web_server = self.web_manager.web_server
-
-        # 初始化版本检查功能
-        self.version_checker.init_version_check()
-
-    def _load_limits_from_config(self):
-        """从配置文件加载群组和用户特定限制（代理方法）"""
-        self.config_loader.load_limits_from_config()
-
-    def _parse_limits_config(
-        self, config_key: str, limits_dict: dict, limit_type: str
-    ) -> None:
-        """通用限制配置解析方法（代理方法）"""
-        self.config_loader.parse_limits_config(config_key, limits_dict, limit_type)
-
-    def _parse_group_limits(self):
-        """解析群组特定限制配置（代理方法）"""
-        self.config_loader.parse_group_limits()
-
-    def _parse_user_limits(self):
-        """解析用户特定限制配置（代理方法）"""
-        self.config_loader.parse_user_limits()
-
-    def _parse_config_lines(self, config_text, parser_func):
-        """通用配置行解析器（代理方法）"""
-        self.config_loader.parse_config_lines(config_text, parser_func)
-
-    def _log(self, level: str, message: str, *args) -> None:
-        """统一的日志记录方法"""
-        self.logger.log(level, message, *args)
-
-    def _log_warning(self, message, *args):
-        """警告日志记录"""
-        self.logger.log_warning(message, *args)
-
-    def _log_error(self, message, *args):
-        """错误日志记录"""
-        self.logger.log_error(message, *args)
-
-    def _log_info(self, message, *args):
-        """信息日志记录"""
-        self.logger.log_info(message, *args)
-
-    def _handle_error(
-        self, error: Exception, context: str = "", user_message: str = None
-    ) -> None:
-        """统一的错误处理方法"""
-        self.logger.handle_error(error, context, user_message)
-
-    def _safe_execute(
-        self, func, *args, context: str = "", default_return=None, **kwargs
-    ):
-        """安全执行函数，捕获异常并记录"""
-        return self.logger.safe_execute(func, *args, context=context, default_return=default_return, **kwargs)
-
-    def _validate_redis_connection(self) -> bool:
-        """验证Redis连接状态"""
-        return self.redis_client.validate_redis_connection()
-
-    def get_redis_status(self):
-        """获取Redis连接状态信息"""
-        return self.redis_client.get_redis_status()
-
-    def _reconnect_redis(self):
-        """重新连接Redis"""
-        result = self.redis_client.reconnect_redis()
-        self.redis = self.redis_client.redis
-        return result
-
-    def _validate_config_structure(self) -> bool:
-        """验证配置结构完整性（代理方法）"""
-        return self.config_loader.validate_config_structure()
-
-    def _safe_parse_int(self, value_str, default=None):
-        """安全解析整数（代理方法）"""
-        return self.config_loader.safe_parse_int(value_str, default)
-
-    def _validate_config_line(self, line, required_separator=":", min_parts=2):
-        """验证配置行格式（代理方法）"""
-        return self.config_loader.validate_config_line(line, required_separator, min_parts)
-
-    def _parse_limit_line(self, line, limits_dict, limit_type):
-        """解析单行限制配置（代理方法）"""
-        self.config_loader.parse_limit_line(line, limits_dict, limit_type)
-
-    def _parse_group_modes(self):
-        """解析群组模式配置（代理方法）"""
-        self.config_loader.parse_group_modes()
-
-    def _parse_group_mode_line(self, line):
-        """解析单行群组模式配置（代理方法）"""
-        self.config_loader.parse_group_mode_line(line)
-
-    def _load_skip_patterns(self):
-        """加载忽略模式配置（代理方法）"""
-        self.config_loader.load_skip_patterns()
-
-    def _load_security_config(self):
-        """加载安全配置（代理方法）"""
-        self.config_loader.load_security_config()
-
-    def _load_basic_security_config(self, security_config):
-        """加载基础安全配置（代理方法）"""
-        self.config_loader.load_basic_security_config(security_config)
-
-    def _load_detection_thresholds(self, security_config):
-        """加载检测阈值配置（代理方法）"""
-        self.config_loader.load_detection_thresholds(security_config)
-
-    def _load_auto_block_config(self, security_config):
-        """加载自动限制配置（代理方法）"""
-        self.config_loader.load_auto_block_config(security_config)
-
-    def _load_notification_config(self, security_config):
-        """加载通知配置（代理方法）"""
-        self.config_loader.load_notification_config(security_config)
-
-    def _init_notification_records(self):
-        """初始化通知记录（代理方法）"""
-        self.config_loader.init_notification_records()
-
-    def _set_default_security_config(self):
-        """设置默认安全配置（代理方法）"""
-        self.config_loader.set_default_security_config()
-
-    def _validate_daily_reset_time(self):
-        """验证每日重置时间配置（代理方法）"""
-        with self.config_loader.lock:
-            self.config_loader.validate_daily_reset_time()
-
-    def _detect_abuse_behavior(self, user_id, timestamp=None):
-        """检测异常使用行为
-
-        这是异常检测的主入口函数，负责协调整个检测流程。
-
-        参数:
-            user_id: 用户ID（字符串或数字）
-            timestamp: 当前时间戳（可选，默认使用当前时间）
-
-        返回:
-            dict: 检测结果，包含以下字段：
-                - is_abuse (bool): 是否检测到异常行为
-                - reason (str): 检测结果描述
-                - type (str, 可选): 异常类型（如"rapid_request", "consecutive_request"）
-                - count (int, 可选): 异常请求次数
-                - block_until (float, 可选): 限制结束时间戳
-                - original_reason (str, 可选): 原始限制原因
-        """
-        if self.security:
-            return self.security.detect_abuse_behavior(user_id, timestamp)
-
-        # 使用内置实现（兼容旧代码）
-        if not self.anti_abuse_enabled:
-            return {"is_abuse": False, "reason": "防刷机制未启用"}
-
+    async def initialize(self) -> None:
+        """Open storage and publish rules; failures leave the plugin not
+        ready (fail closed) with partial resources closed."""
+        self._publish_rules()
         try:
-            return self._execute_abuse_detection_pipeline(user_id, timestamp)
-        except Exception as e:
-            self._log_error("检测异常使用行为失败: {}", str(e))
-            return {"is_abuse": False, "reason": "检测失败"}
-
-    def _execute_abuse_detection_pipeline(self, user_id, timestamp):
-        """执行异常检测流水线
-
-        这是异常检测的核心流程，按顺序执行以下步骤：
-        1. 清理过期通知记录
-        2. 检查用户限制状态
-        3. 初始化用户记录
-        4. 记录当前请求并清理过期记录
-        5. 执行异常检测规则
-        6. 更新用户统计信息
-
-        参数:
-            user_id: 用户ID（字符串）
-            timestamp: 当前时间戳（可选）
-
-        返回:
-            dict: 检测结果，格式与 _detect_abuse_behavior 相同
-        """
-        user_id = str(user_id)
-        current_time = timestamp or time.time()
-
-        try:
-            # 执行异常检测流程
-            return self._run_abuse_detection_flow(user_id, current_time)
-
-        except Exception as e:
-            self._log_error("异常检测流水线执行失败 - 用户 {}: {}", user_id, str(e))
-            # 在检测过程中发生异常时，返回安全结果，避免误判
-            return {"is_abuse": False, "reason": "检测过程异常，允许使用"}
-
-    def _run_abuse_detection_flow(self, user_id, current_time):
-        """执行异常检测流程
-
-        参数:
-            user_id: 用户ID（字符串）
-            current_time: 当前时间戳
-
-        返回:
-            dict: 检测结果
-        """
-        # 步骤1: 清理过期通知记录
-        self._cleanup_expired_notifications(current_time)
-
-        # 步骤2: 检查用户是否已被限制
-        block_check_result = self._check_user_block_status(user_id, current_time)
-        if block_check_result["is_abuse"]:
-            return block_check_result
-
-        # 步骤3: 初始化用户记录
-        self._init_user_records(user_id)
-
-        # 步骤4: 记录用户请求并清理过期记录
-        self._record_user_request(user_id, current_time)
-
-        # 步骤5: 执行异常检测规则
-        abuse_result = self._execute_abuse_detection_rules(user_id, current_time)
-        if abuse_result["is_abuse"]:
-            return abuse_result
-
-        # 步骤6: 更新用户统计信息
-        self._update_user_stats(user_id, current_time)
-
-        return {"is_abuse": False, "reason": "正常使用"}
-
-    def _execute_abuse_detection_rules(self, user_id, current_time):
-        """执行异常检测规则
-
-        按顺序执行以下检测规则：
-        1. 快速请求检测：检查用户在短时间内是否发送过多请求
-        2. 连续请求检测：检查用户是否连续发送请求（间隔时间过短）
-
-        参数:
-            user_id: 用户ID（字符串）
-            current_time: 当前时间戳
-
-        返回:
-            dict: 检测结果，如果任一规则检测到异常则立即返回
-        """
-        try:
-            # 检测快速请求异常
-            rapid_request_result = self._detect_rapid_requests(user_id, current_time)
-            if rapid_request_result["is_abuse"]:
-                return rapid_request_result
-
-            # 检测连续请求异常
-            consecutive_request_result = self._detect_consecutive_requests(
-                user_id, current_time
-            )
-            if consecutive_request_result["is_abuse"]:
-                return consecutive_request_result
-
-            return {"is_abuse": False, "reason": "所有检测规则通过"}
-
-        except Exception as e:
-            self._log_error("异常检测规则执行失败 - 用户 {}: {}", user_id, str(e))
-            # 在规则检测过程中发生异常时，返回安全结果
-            return {"is_abuse": False, "reason": "规则检测异常，允许使用"}
-
-    def _cleanup_expired_notifications(self, current_time):
-        """清理过期通知记录（保留最近24小时的数据）"""
-        try:
-            notification_cutoff_time = current_time - 86400  # 24小时
-            if hasattr(self, "notified_users"):
-                self.notified_users = {
-                    uid: time
-                    for uid, time in self.notified_users.items()
-                    if time > notification_cutoff_time
-                }
-            if hasattr(self, "notified_admins"):
-                self.notified_admins = {
-                    uid: time
-                    for uid, time in self.notified_admins.items()
-                    if time > notification_cutoff_time
-                }
-        except Exception as e:
-            self._log_error("清理过期通知记录失败: {}", str(e))
-            # 清理失败不影响主要功能，继续执行
-
-    def _check_user_block_status(self, user_id, current_time):
-        """检查用户是否已被限制"""
-        try:
-            if hasattr(self, "blocked_users") and user_id in self.blocked_users:
-                block_info = self.blocked_users[user_id]
-                if current_time < block_info["block_until"]:
-                    return {
-                        "is_abuse": True,
-                        "reason": "用户已被限制",
-                        "block_until": block_info["block_until"],
-                        "original_reason": block_info["reason"],
-                    }
-                else:
-                    # 限制已过期，移除记录
-                    self._cleanup_expired_block(user_id)
-            return {"is_abuse": False, "reason": "用户未被限制"}
-        except Exception as e:
-            self._log_error("检查用户限制状态失败 - 用户 {}: {}", user_id, str(e))
-            # 检查失败时返回安全结果
-            return {"is_abuse": False, "reason": "限制状态检查异常，允许使用"}
-
-    def _cleanup_expired_block(self, user_id):
-        """清理过期的用户限制记录"""
-        del self.blocked_users[user_id]
-        if user_id in self.abuse_records:
-            del self.abuse_records[user_id]
-        if user_id in self.abuse_stats:
-            del self.abuse_stats[user_id]
-
-    def _init_user_records(self, user_id):
-        """初始化用户记录"""
-        try:
-            if not hasattr(self, "abuse_records"):
-                self.abuse_records = {}
-            if not hasattr(self, "abuse_stats"):
-                self.abuse_stats = {}
-
-            if user_id not in self.abuse_records:
-                self.abuse_records[user_id] = []
-            if user_id not in self.abuse_stats:
-                self.abuse_stats[user_id] = {
-                    "last_request_time": 0,
-                    "consecutive_count": 0,
-                    "rapid_count": 0,
-                }
-        except Exception as e:
-            self._log_error("初始化用户记录失败 - 用户 {}: {}", user_id, str(e))
-            # 初始化失败不影响主要功能，继续执行
-
-    def _record_user_request(self, user_id, current_time):
-        """记录用户请求并清理过期记录"""
-        try:
-            # 确保记录字典存在
-            if not hasattr(self, "abuse_records") or user_id not in self.abuse_records:
-                self._init_user_records(user_id)
-
-            # 记录当前请求
-            self.abuse_records[user_id].append(current_time)
-
-            # 清理过期记录（保留最近1小时的数据）
-            cutoff_time = current_time - 3600
-            self.abuse_records[user_id] = [
-                t for t in self.abuse_records[user_id] if t > cutoff_time
-            ]
-
-        except Exception as e:
-            self._log_error("记录用户请求失败 - 用户 {}: {}", user_id, str(e))
-            # 记录失败不影响主要功能，继续执行
-
-    def _detect_rapid_requests(self, user_id, current_time):
-        """检测快速请求异常"""
-        recent_requests = [
-            t
-            for t in self.abuse_records[user_id]
-            if t > current_time - self.rapid_request_window
-        ]
-
-        if len(recent_requests) >= self.rapid_request_threshold:
-            return {
-                "is_abuse": True,
-                "reason": f"快速请求异常：{len(recent_requests)}次/{self.rapid_request_window}秒",
-                "type": "rapid_request",
-                "count": len(recent_requests),
-            }
-        return {"is_abuse": False, "reason": "快速请求正常"}
-
-    def _detect_consecutive_requests(self, user_id, current_time):
-        """检测连续请求异常"""
-        stats = self.abuse_stats[user_id]
-        time_since_last = (
-            current_time - stats["last_request_time"]
-            if stats["last_request_time"] > 0
-            else float("inf")
+            await self.store.open()
+            self.migration_state = await migration_mod.migration_state(self.store)
+            await self.store.cleanup_expired_blocks(time.time())
+        except Exception as exc:  # noqa: BLE001 - init must not raise half-open
+            logger.error(f"[daily_limit] 初始化失败: {exc}")
+            await self.store.close()
+            self.ready = False
+            return
+        self.ready = True
+        self._maintenance_task = asyncio.create_task(
+            self._maintenance_loop(), name="daily_limit_maintenance"
+        )
+        logger.info(
+            f"[daily_limit] {self.plugin_version} 已就绪 "
+            f"(迁移状态: {self.migration_state}; "
+            f"规则警告 {len(self._rules.warnings)} 条)"
         )
 
-        if time_since_last <= self.consecutive_request_window:
-            stats["consecutive_count"] += 1
-            if stats["consecutive_count"] >= self.consecutive_request_threshold:
-                return {
-                    "is_abuse": True,
-                    "reason": f"连续请求异常：{stats['consecutive_count']}次连续请求",
-                    "type": "consecutive_request",
-                    "count": stats["consecutive_count"],
-                }
-        else:
-            stats["consecutive_count"] = 1
-
-        return {"is_abuse": False, "reason": "连续请求正常"}
-
-    def _update_user_stats(self, user_id, current_time):
-        """更新用户统计信息"""
-        self.abuse_stats[user_id]["last_request_time"] = current_time
-
-    async def _block_user_for_abuse(self, user_id, reason, duration=None):
-        """限制用户使用
-
-        参数:
-            user_id: 用户ID
-            reason: 限制原因
-            duration: 限制时长（秒），默认使用配置值
-
-        返回:
-            dict: 包含限制信息的字典
-        """
-        if self.security:
-            return await self.security.block_user_for_abuse(user_id, reason, duration)
-
-        # 使用内置实现（兼容旧代码）
-        try:
-            user_id = str(user_id)
-            block_duration = duration or self.auto_block_duration
-            block_until = time.time() + block_duration
-
-            block_info = {
-                "block_until": block_until,
-                "reason": reason,
-                "blocked_at": time.time(),
-                "duration": block_duration,
-            }
-
-            self.blocked_users[user_id] = block_info
-
-            self._log_warning(
-                "用户 {} 因 {} 被限制使用 {} 秒", user_id, reason, block_duration
-            )
-
-            # 注意：管理员通知现在由 _handle_abuse_detected 方法统一处理
-            # 避免重复发送通知
-
-            return block_info
-
-        except Exception as e:
-            self._log_error("限制用户失败: {}", str(e))
-            # 返回一个默认的block_info，避免后续代码出错
-            return {
-                "block_until": time.time() + 300,  # 默认5分钟
-                "reason": reason,
-                "blocked_at": time.time(),
-                "duration": 300,
-            }
-
-    async def _notify_admins_about_block(self, user_id, reason, duration):
-        """通知管理员关于用户限制"""
-        try:
-            from astrbot.api.event import MessageChain
-
-            message = (
-                f"🛡️ 防刷机制通知\n"
-                f"══════════\n"
-                f"• 用户ID：{user_id}\n"
-                f"• 限制原因：{reason}\n"
-                f"• 限制时长：{duration}秒\n"
-                f"• 限制时间：{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}\n"
-                f"\n💡 如需解除限制，请使用命令：\n"
-                f"/limit security unblock {user_id}"
-            )
-
-            # 为每个管理员用户发送通知
-            for admin_user in self.admin_users:
-                try:
-                    # 构建管理员用户的会话标识
-                    # 格式：platform_name:message_type:session_id
-                    # 根据实际UMO格式：QQ:FriendMessage:123456789
-                    admin_umo = f"QQ:FriendMessage:{admin_user}"  # QQ平台私聊格式
-
-                    # 创建消息链
-                    message_chain = MessageChain().message(message)
-
-                    # 发送主动消息
-                    await self.context.send_message(admin_umo, message_chain)
-                    self._log_info("已向管理员 {} 发送限制通知", admin_user)
-
-                except Exception as admin_error:
-                    self._log_error(
-                        "向管理员 {} 发送通知失败: {}", admin_user, str(admin_error)
-                    )
-
-            self._log_info("管理员通知发送完成")
-
-        except Exception as e:
-            self._log_error("发送管理员通知失败: {}", str(e))
-
-    def _validate_daily_reset_time(self):
-        """验证每日重置时间配置"""
-        with self.config_loader.lock:
-            reset_time_str = self.config["limits"].get("daily_reset_time", "00:00")
-
-            # 验证重置时间格式
+    async def terminate(self) -> None:
+        """Revoke readiness first, then close resources with a bound."""
+        self.ready = False
+        if self._maintenance_task is not None:
+            self._maintenance_task.cancel()
             try:
-                reset_hour, reset_minute = map(int, reset_time_str.split(":"))
-                if not (0 <= reset_hour <= 23 and 0 <= reset_minute <= 59):
-                    raise ValueError("重置时间格式错误")
-                self._log_info("重置时间配置验证通过: {}", reset_time_str)
-            except (ValueError, AttributeError) as e:
-                # 如果配置格式错误，记录警告并使用默认值
-                self._log_warning(
-                    "重置时间配置格式错误: {}，错误: {}，使用默认值00:00", reset_time_str, e
-                )
-                # 自动修复为默认值
-                self.config["limits"]["daily_reset_time"] = "00:00"
-                try:
-                    self.config.save_config()
-                    self._log_info("已自动修复重置时间配置为默认值00:00")
-                except Exception as save_error:
-                    self._log_error("保存重置时间配置失败: {}", save_error)
-
-    def _save_group_limit(self, group_id, limit):
-        """保存群组特定限制到配置文件（新格式：群组ID:限制次数）"""
-        with self.config_loader.lock:
-            group_id = str(group_id)
-
-            # 获取当前配置文本
-            current_text = self.config["limits"].get("group_limits", "").strip()
-            lines = current_text.split("\n") if current_text else []
-
-            # 查找并更新现有行，或添加新行
-            updated = False
-            new_lines = []
-            for line in lines:
-                line = line.strip()
-                if line and ":" in line:
-                    parts = line.split(":", 1)
-                    if len(parts) == 2 and parts[0].strip() == group_id:
-                        # 更新现有行
-                        new_lines.append(f"{group_id}:{limit}")
-                        updated = True
-                    else:
-                        # 保留其他行
-                        new_lines.append(line)
-
-            # 如果没有找到现有行，添加新行
-            if not updated:
-                new_lines.append(f"{group_id}:{limit}")
-
-            # 更新配置并保存
-            self.config["limits"]["group_limits"] = "\n".join(new_lines)
-            self.config.save_config()
-
-    def _save_user_limit(self, user_id, limit):
-        """保存用户特定限制到配置文件（新格式：用户ID:限制次数）"""
-        with self.config_loader.lock:
-            user_id = str(user_id)
-
-            # 获取当前配置文本
-            current_text = self.config["limits"].get("user_limits", "").strip()
-            lines = current_text.split("\n") if current_text else []
-
-            # 查找并更新现有行，或添加新行
-            updated = False
-            new_lines = []
-            for line in lines:
-                line = line.strip()
-                if line and ":" in line:
-                    parts = line.split(":", 1)
-                    if len(parts) == 2 and parts[0].strip() == user_id:
-                        # 更新现有行
-                        new_lines.append(f"{user_id}:{limit}")
-                        updated = True
-                    else:
-                        # 保留其他行
-                        new_lines.append(line)
-
-            # 如果没有找到现有行，添加新行
-            if not updated:
-                new_lines.append(f"{user_id}:{limit}")
-
-            # 更新配置并保存
-            self.config["limits"]["user_limits"] = "\n".join(new_lines)
-            self.config.save_config()
-
-    def _save_group_mode(self, group_id, mode):
-        """保存群组模式配置到配置文件（新格式：群组ID:模式）"""
-        with self.config_loader.lock:
-            group_id = str(group_id)
-
-            # 获取当前配置文本
-            current_text = self.config["limits"].get("group_mode_settings", "").strip()
-            lines = current_text.split("\n") if current_text else []
-
-            # 查找并更新现有行，或添加新行
-            updated = False
-            new_lines = []
-            for line in lines:
-                line = line.strip()
-                if line and ":" in line:
-                    parts = line.split(":", 1)
-                    if len(parts) == 2 and parts[0].strip() == group_id:
-                        # 更新现有行
-                        new_lines.append(f"{group_id}:{mode}")
-                        updated = True
-                    else:
-                        # 保留其他行
-                        new_lines.append(line)
-
-            # 如果没有找到现有行，添加新行
-            if not updated:
-                new_lines.append(f"{group_id}:{mode}")
-
-            # 更新配置并保存
-            self.config["limits"]["group_mode_settings"] = "\n".join(new_lines)
-            self.config.save_config()
-
-    def _init_redis(self):
-        """初始化Redis连接"""
-        self.redis_client.init_redis()
-        self.redis = self.redis_client.redis
-
-    def _init_web_server(self):
-        """
-        初始化Web服务器（代理方法）
-
-        返回：
-            bool: 初始化成功返回True，失败返回False
-        """
-        return self.web_manager.init_web_server()
-
-    def _create_web_server_instance(self):
-        """创建Web服务器实例（代理方法）"""
-        from web_server import WebServer as _WebServer
-        web_config = self.config.get("web_server", {})
-        host = web_config.get("host", "127.0.0.1")
-        port = web_config.get("port", 10245)
-        domain = web_config.get("domain", "")
-        return _WebServer(self, host=host, port=port, domain=domain)
-
-    def _start_web_server(self):
-        """启动Web服务器（代理方法）"""
-        return self.web_manager.start_web_server()
-
-    def _handle_web_server_start_success(self):
-        """处理Web服务器启动成功的情况（代理方法）"""
-        self.web_manager.handle_web_server_start_success()
-
-    def _log_web_server_access_url(self):
-        """记录Web服务器访问地址（代理方法）"""
-        self.web_manager.log_web_server_access_url()
-
-    def _handle_web_server_start_failure(self):
-        """处理Web服务器启动失败的情况（代理方法）"""
-        self.web_manager.handle_web_server_start_failure()
-
-    def _handle_web_server_init_error(self, error):
-        """处理Web服务器初始化错误（代理方法）"""
-        self.web_manager.handle_web_server_init_error(error)
-
-    def _is_web_server_running(self):
-        """
-        检查Web服务器是否正在运行（代理方法）
-
-        返回：
-            bool: Web服务器是否正在运行
-        """
-        if hasattr(self, "web_server") and self.web_server:
-            return self.web_server.is_running()
-        return False
-
-    def get_web_server_status(self):
-        """
-        获取Web服务器状态信息
-
-        返回：
-            dict: Web服务器状态信息字典，如果未启动则返回None
-        """
-        if hasattr(self, "web_server") and self.web_server:
-            return self.web_server.get_status()
-        return None
-
-    # Redis键生成代理方法
-    def _get_today_key(self):
-        """获取考虑自定义重置时间的日期键（代理方法）"""
-        return self.redis_keys.get_today_key()
-
-    def _get_user_key(self, user_id, group_id=None):
-        """获取用户在特定群组的Redis键（代理方法）"""
-        return self.redis_keys.get_user_key(user_id, group_id)
-
-    def _get_group_key(self, group_id):
-        """获取群组共享的Redis键（代理方法）"""
-        return self.redis_keys.get_group_key(group_id)
-
-    def _get_reset_period_date(self):
-        """获取考虑自定义重置时间的日期字符串（代理方法）"""
-        return self.redis_keys.get_reset_period_date()
-
-    def _get_usage_record_key(self, user_id, group_id=None, date_str=None):
-        """获取使用记录Redis键（代理方法）"""
-        return self.redis_keys.get_usage_record_key(user_id, group_id, date_str)
-
-    def _get_usage_stats_key(self, date_str=None):
-        """获取使用统计Redis键（代理方法）"""
-        return self.redis_keys.get_usage_stats_key(date_str)
-
-    def _get_trend_stats_key(self, period_type, period_value):
-        """获取趋势统计Redis键（代理方法）"""
-        return self.redis_keys.get_trend_stats_key(period_type, period_value)
-
-    def _get_week_number(self, date_obj=None):
-        """获取日期对应的周数（代理方法）"""
-        return self.redis_keys.get_week_number(date_obj)
-
-    def _get_month_key(self, date_obj=None):
-        """获取月份键（代理方法）"""
-        return self.redis_keys.get_month_key(date_obj)
-
-    def _get_hour_key(self, date_obj=None):
-        """获取小时键（代理方法）"""
-        return self.redis_keys.get_hour_key(date_obj)
-
-    def _get_seconds_until_tomorrow(self):
-        """获取到下次重置时间的秒数（代理方法）"""
-        return self.redis_keys.get_seconds_until_tomorrow()
-
-    def _get_reset_time(self):
-        """返回下一次每日重置的日期和时间。"""
-        now = datetime.datetime.now()
-        reset_at = datetime.datetime.combine(now.date(), self.message_builder.get_reset_time())
-        if now >= reset_at:
-            reset_at += datetime.timedelta(days=1)
-        return reset_at
-
-    def _record_trend_data(self, user_id, group_id=None, usage_type="llm_request"):
-        """记录趋势分析数据
-
-        记录小时、日、周、月四个维度的使用趋势数据
-        """
-        if not self.redis:
-            return False
-
+                await self._maintenance_task
+            except asyncio.CancelledError:
+                pass
+            self._maintenance_task = None
+        # Drain in-flight Page requests without waiting forever: a held
+        # lease keeps the store open only up to the timeout.
         try:
-            current_time = datetime.datetime.now()
-
-            # 记录小时趋势数据，精确到小时级别
-            hour_key = self._get_trend_stats_key(
-                "hourly", self._get_hour_key(current_time)
+            await asyncio.wait_for(
+                self._leases_drained.wait(), timeout=_PAGE_LEASE_TIMEOUT
             )
-            self._update_trend_stats(hour_key, user_id, group_id, usage_type)
-
-            # 记录日趋势数据，使用与主逻辑相同的日期计算
-            daily_key = self._get_trend_stats_key(
-                "daily", self._get_reset_period_date()
-            )
-            self._update_trend_stats(daily_key, user_id, group_id, usage_type)
-
-            # 记录周趋势数据
-            week_number = self._get_week_number(current_time)
-            year = current_time.year
-            weekly_key = self._get_trend_stats_key("weekly", f"{year}-W{week_number}")
-            self._update_trend_stats(weekly_key, user_id, group_id, usage_type)
-
-            # 记录月趋势数据
-            month_key = self._get_trend_stats_key(
-                "monthly", self._get_month_key(current_time)
-            )
-            self._update_trend_stats(month_key, user_id, group_id, usage_type)
-
-            return True
-        except Exception as e:
-            self._log_error("记录趋势数据失败: {}", str(e))
-            return False
-
-    def _update_trend_stats(self, trend_key, user_id, group_id, usage_type):
-        """更新趋势统计数据"""
-        current_time = datetime.datetime.now()
-
-        # 执行主要统计更新
-        self._update_trend_basic_stats(
-            trend_key, user_id, group_id, usage_type, current_time
-        )
-
-        # 处理小时统计的特殊逻辑
-        if "hourly" in trend_key:
-            self._update_hourly_stats(trend_key, user_id, group_id, current_time)
-
-        # 更新峰值请求数（非小时统计）
-        if "hourly" not in trend_key:
-            self._update_peak_stats(trend_key, current_time)
-
-    def _update_trend_basic_stats(
-        self, trend_key, user_id, group_id, usage_type, current_time
-    ):
-        """更新趋势基本统计数据"""
-        pipe = self.redis.pipeline()
-
-        # 更新总请求数
-        pipe.hincrby(trend_key, "total_requests", 1)
-
-        # 更新用户统计
-        pipe.hincrby(trend_key, f"user:{user_id}", 1)
-
-        # 更新群组统计（如果有群组）
-        if group_id:
-            pipe.hincrby(trend_key, f"group:{group_id}", 1)
-
-        # 更新使用类型统计
-        pipe.hincrby(trend_key, f"usage_type:{usage_type}", 1)
-
-        # 记录统计数据的更新时间
-        pipe.hset(trend_key, "updated_at", current_time.timestamp())
-
-        # 设置过期时间
-        pipe.expire(trend_key, self._get_trend_expiry_seconds(trend_key))
-
-        pipe.execute()
-
-    def _get_trend_expiry_seconds(self, trend_key):
-        """获取趋势数据的过期时间（秒）"""
-        if "monthly" in trend_key:
-            return 180 * 24 * 3600  # 6个月
-        elif "weekly" in trend_key:
-            return 84 * 24 * 3600  # 12周
-        elif "daily" in trend_key:
-            return 30 * 24 * 3600  # 30天
-        elif "hourly" in trend_key:
-            return 7 * 24 * 3600  # 7天
-        else:  # daily
-            return 30 * 24 * 3600  # 30天
-
-    def _update_hourly_stats(self, trend_key, user_id, group_id, current_time):
-        """更新小时统计的特殊数据"""
-        pipe = self.redis.pipeline()
-
-        # 记录请求计数
-        pipe.hincrby(trend_key, "request_count", 1)
-
-        # 记录当前时间戳
-        pipe.hset(trend_key, "last_request_time", current_time.timestamp())
-
-        # 更新活跃用户集
-        active_users_key = f"{trend_key}:active_users"
-        pipe.sadd(active_users_key, user_id)
-        pipe.expire(active_users_key, 7 * 24 * 3600)
-
-        # 如果有群组，更新活跃群组集
-        if group_id:
-            active_groups_key = f"{trend_key}:active_groups"
-            pipe.sadd(active_groups_key, group_id)
-            pipe.expire(active_groups_key, 7 * 24 * 3600)
-
-        pipe.execute()
-
-    def _update_peak_stats(self, trend_key, current_time):
-        """更新峰值请求数"""
-        # 单独获取当前总请求数和峰值，不使用Pipeline
-        current_total = self.redis.hget(trend_key, "total_requests")
-        current_peak = self.redis.hget(trend_key, "peak_requests")
-
-        # 转换为整数进行比较
-        current_total_int = int(current_total) if current_total else 0
-        current_peak_int = int(current_peak) if current_peak else 0
-
-        # 如果当前总请求数大于峰值，更新峰值
-        if current_total_int > current_peak_int:
-            peak_pipe = self.redis.pipeline()
-            peak_pipe.hset(trend_key, "peak_requests", current_total_int)
-            peak_pipe.hset(trend_key, "peak_time", current_time.timestamp())
-            peak_pipe.execute()
-
-    def _should_skip_message(self, message_str):
-        """检查消息是否应该忽略处理"""
-        return self.limiter.should_skip_message(message_str)
-
-    def _get_group_mode(self, group_id):
-        """获取群组的模式配置"""
-        return self.limiter.get_group_mode(group_id)
-
-    def _parse_time_string(self, time_str):
-        """解析时间字符串为时间对象"""
-        return self.limiter.parse_time_string(time_str)
-
-    def _is_in_time_period(self, current_time_str, start_time_str, end_time_str):
-        """检查当前时间是否在指定时间段内"""
-        return self.limiter.is_in_time_period(current_time_str, start_time_str, end_time_str)
-
-    def _get_current_time_period_limit(self):
-        """获取当前时间段适用的限制"""
-        return self.limiter.get_current_time_period_limit()
-
-    def _get_time_period_usage_key(self, user_id, group_id=None, time_period_id=None):
-        """获取时间段使用次数的Redis键"""
-        if self.limiter:
-            return self.limiter.get_time_period_usage_key(user_id, group_id, time_period_id)
-
-        # 使用内置实现（兼容旧代码）
-        if time_period_id is None:
-            # 如果没有指定时间段ID，使用当前时间段
-            current_time_str = datetime.datetime.now().strftime("%H:%M")
-            for i, time_limit in enumerate(self.time_period_limits):
-                if self.time_period_mgr.is_in_time_period(
-                    current_time_str, time_limit["start_time"], time_limit["end_time"]
-                ):
-                    time_period_id = i
-                    break
-
-            if time_period_id is None:
-                return None
-
-        if group_id is None:
-            group_id = "private_chat"
-
-        # 使用与_today_key相同的逻辑，确保日期一致性
-        date_str = self._get_reset_period_date()
-        return f"astrbot:time_period_limit:{date_str}:{time_period_id}:{group_id}:{user_id}"
-
-    def _get_time_period_usage(self, user_id, group_id=None):
-        """获取用户在时间段内的使用次数"""
-        if self.limiter:
-            return self.limiter.get_time_period_usage(user_id, group_id)
-
-        # 使用内置实现（兼容旧代码）
-        if not self.redis:
-            return 0
-
-        key = self.time_period_mgr.get_time_period_usage_key(user_id, group_id)
-        if key is None:
-            return 0
-
-        usage = self.redis.get(key)
-        return int(usage) if usage else 0
-
-    def _increment_time_period_usage(self, user_id, group_id=None):
-        """增加用户在时间段内的使用次数"""
-        if self.limiter:
-            return self.limiter.increment_time_period_usage(user_id, group_id)
-
-        # 使用内置实现（兼容旧代码）
-        if not self.redis:
-            return False
-
-        key = self.time_period_mgr.get_time_period_usage_key(user_id, group_id)
-        if key is None:
-            return False
-
-        # 增加计数并设置过期时间
-        pipe = self.redis.pipeline()
-        pipe.incr(key)
-
-        # 设置过期时间到下次重置时间
-        seconds_until_tomorrow = self._get_seconds_until_tomorrow()
-        pipe.expire(key, seconds_until_tomorrow)
-
-        pipe.execute()
-        return True
-
-    def _get_user_limit(self, user_id, group_id=None):
-        """获取用户的调用限制次数"""
-        if self.limiter:
-            return self.limiter.get_user_limit(user_id, group_id)
-
-        # 使用内置实现（兼容旧代码）
-        user_id_str = str(user_id)
-
-        # 检查用户是否豁免（优先级最高）
-        if user_id_str in self.config["limits"]["exempt_users"]:
-            return float("inf")  # 无限制
-
-        # 检查时间段限制（优先级第二）
-        time_period_limit = self.time_period_mgr.get_current_time_period_limit()
-        if time_period_limit is not None:
-            return time_period_limit
-
-        # 检查用户是否为优先级用户（优先级第三）
-        if user_id_str in self.config["limits"].get("priority_users", []):
-            # 优先级用户在任何群聊中只受特定限制，不参与特定群聊限制
-            if user_id_str in self.user_limits:
-                return self.user_limits[user_id_str]
-            else:
-                return self.config["limits"]["default_daily_limit"]
-
-        # 检查用户特定限制
-        if user_id_str in self.user_limits:
-            return self.user_limits[user_id_str]
-
-        # 检查群组特定限制
-        if group_id and str(group_id) in self.group_limits:
-            return self.group_limits[str(group_id)]
-
-        # 返回默认限制
-        return self.config["limits"]["default_daily_limit"]
-
-    def _get_usage_by_type(self, user_id=None, group_id=None):
-        """通用使用次数获取函数"""
-        if not self.redis:
-            return 0
-
-        try:
-            # 检查时间段限制（优先级最高）
-            time_period_limit = self.time_period_mgr.get_current_time_period_limit()
-            if time_period_limit is not None:
-                # 有时间段限制时，使用时间段内的使用次数
-                return self.time_period_mgr.get_time_period_usage(user_id, group_id)
-
-            # 没有时间段限制时，使用日使用次数
-            if user_id is None:
-                key = self._get_group_key(group_id)
-            else:
-                key = self._get_user_key(user_id, group_id)
-
-            usage = self.redis.get(key)
-            return int(usage) if usage else 0
-        except Exception as e:
-            self._log_error(
-                "获取使用次数失败 (用户: {}, 群组: {}): {}", user_id, group_id, str(e)
-            )
-            return 0
-
-    def _get_user_usage(self, user_id, group_id=None):
-        """获取用户已使用次数（兼容旧版本）"""
-        return self._get_usage_by_type(user_id=user_id, group_id=group_id)
-
-    def _get_group_usage(self, group_id):
-        """获取群组共享使用次数"""
-        return self._get_usage_by_type(group_id=group_id)
-
-    def _increment_usage_by_type(self, user_id=None, group_id=None):
-        """通用使用次数增加函数"""
-        if not self.redis:
-            return False
-
-        try:
-            # 检查时间段限制（优先级最高）
-            time_period_limit = self.time_period_mgr.get_current_time_period_limit()
-            if time_period_limit is not None:
-                # 有时间段限制时，增加时间段使用次数
-                if self._increment_time_period_usage(user_id, group_id):
-                    return True
-
-            # 没有时间段限制时，增加日使用次数
-            if user_id is None:
-                key = self._get_group_key(group_id)
-            else:
-                key = self._get_user_key(user_id, group_id)
-
-            # 增加计数并设置过期时间
-            pipe = self.redis.pipeline()
-            pipe.incr(key)
-
-            # 设置过期时间到下次重置时间
-            seconds_until_tomorrow = self._get_seconds_until_tomorrow()
-            pipe.expire(key, seconds_until_tomorrow)
-
-            pipe.execute()
-            return True
-        except Exception as e:
-            self._log_error(
-                "增加使用次数失败 (用户: {}, 群组: {}): {}", user_id, group_id, str(e)
-            )
-            return False
-
-    def _increment_user_usage(self, user_id, group_id=None):
-        """增加用户使用次数（兼容旧版本）"""
-        return self._increment_usage_by_type(user_id=user_id, group_id=group_id)
-
-    def _increment_group_usage(self, group_id):
-        """增加群组共享使用次数"""
-        return self._increment_usage_by_type(group_id=group_id)
-
-    def _record_usage(self, user_id, group_id=None, usage_type="llm_request"):
-        """
-        记录使用情况
-
-        参数：
-            user_id: 用户ID
-            group_id: 群组ID（可选）
-            usage_type: 使用类型，默认为"llm_request"
-
-        返回：
-            bool: 记录成功返回True，失败返回False
-        """
-        return self.usage_tracker.record_usage(user_id, group_id, usage_type)
-
-    def _update_usage_stats(self, user_id, group_id=None):
-        """
-        更新使用统计信息
-
-        更新用户和群组的使用统计信息，包括：
-        - 活跃用户统计
-        - 活跃群组统计
-        - 总请求数统计
-
-        参数：
-            user_id: 用户ID
-            group_id: 群组ID（可选）
-
-        返回：
-            bool: 更新成功返回True，失败返回False
-        """
-        if not self.redis:
-            return False
-
-        try:
-            date_str = self._get_reset_period_date()
-            stats_key = self._get_usage_stats_key(date_str)
-
-            # 收集需要更新的统计键
-            keys_to_update = self._collect_stats_keys(stats_key, user_id, group_id)
-
-            # 更新所有统计
-            self._update_all_stats(keys_to_update)
-
-            # 设置过期时间
-            self._set_expiry_for_stats_keys(keys_to_update)
-
-            return True
-        except Exception as e:
-            self._log_error(
-                "更新使用统计失败 (用户: {}, 群组: {}): {}", user_id, group_id, str(e)
-            )
-            return False
-
-    def _collect_stats_keys(self, stats_key, user_id, group_id):
-        """收集需要更新的统计键"""
-        keys_to_update = {
-            "user_stats": f"{stats_key}:user:{user_id}",
-            "global_stats": f"{stats_key}:global",
-        }
-
-        if group_id:
-            keys_to_update["group_stats"] = f"{stats_key}:group:{group_id}"
-            keys_to_update["group_user_stats"] = (
-                f"{stats_key}:group:{group_id}:user:{user_id}"
-            )
-
-        return keys_to_update
-
-    def _update_all_stats(self, keys_to_update):
-        """更新所有统计信息"""
-        # 更新用户统计
-        self.redis.hincrby(keys_to_update["user_stats"], "total_usage", 1)
-
-        # 更新全局统计
-        self.redis.hincrby(keys_to_update["global_stats"], "total_requests", 1)
-
-    def _get_daily_trend_data(self, days: int, current_time: datetime.datetime) -> dict:
-        """获取日趋势数据
-
-        参数：
-            days: 查询天数
-            current_time: 当前时间
-
-        返回：
-            dict: 日趋势数据
-        """
-        trend_data = {}
-        for i in range(days):
-            # 为每一天计算对应的重置周期日期
-            date_obj = current_time - datetime.timedelta(days=i)
-
-            # 使用与_get_reset_period_date相同的逻辑
-            reset_time = self.message_builder.get_reset_time()
-            temp_current = datetime.datetime.combine(date_obj.date(), reset_time)
-
-            if date_obj < temp_current:
-                date_obj = date_obj - datetime.timedelta(days=1)
-
-            date_key = date_obj.strftime("%Y-%m-%d")
-            trend_key = self._get_trend_stats_key("daily", date_key)
-
-            data = self._get_trend_stats_by_key(trend_key)
-            if data:
-                trend_data[date_key] = data
-        return trend_data
-
-    def _get_weekly_trend_data(
-        self, weeks: int, current_time: datetime.datetime
-    ) -> dict:
-        """获取周趋势数据
-
-        参数：
-            weeks: 查询周数
-            current_time: 当前时间
-
-        返回：
-            dict: 周趋势数据
-        """
-        trend_data = {}
-        for i in range(weeks):
-            date_obj = current_time - datetime.timedelta(weeks=i)
-            week_number = self._get_week_number(date_obj)
-            year = date_obj.year
-            week_key = f"{year}-W{week_number}"
-            trend_key = self._get_trend_stats_key("weekly", week_key)
-
-            data = self._get_trend_stats_by_key(trend_key)
-            if data:
-                trend_data[week_key] = data
-        return trend_data
-
-    def _get_monthly_trend_data(
-        self, months: int, current_time: datetime.datetime
-    ) -> dict:
-        """获取月趋势数据
-
-        参数：
-            months: 查询月数
-            current_time: 当前时间
-
-        返回：
-            dict: 月趋势数据
-        """
-        trend_data = {}
-        for i in range(months):
-            date_obj = current_time - datetime.timedelta(days=30 * i)
-            month_key = self._get_month_key(date_obj)
-            trend_key = self._get_trend_stats_key("monthly", month_key)
-
-            data = self._get_trend_stats_by_key(trend_key)
-            if data:
-                trend_data[month_key] = data
-        return trend_data
-
-    def _get_trend_data(self, period_type, days=7):
-        """获取趋势数据
-
-        参数：
-            period_type: 统计周期类型 ('daily', 'weekly', 'monthly')
-            days: 查询天数（仅对daily类型有效）
-        """
-        if not self.redis:
-            return {}
-
-        try:
-            current_time = datetime.datetime.now()
-
-            if period_type == "daily":
-                return self._get_daily_trend_data(days, current_time)
-            elif period_type == "weekly":
-                return self._get_weekly_trend_data(4, current_time)
-            elif period_type == "monthly":
-                return self._get_monthly_trend_data(6, current_time)
-            else:
-                return {}
-
-        except Exception as e:
-            self._log_error("获取趋势数据失败: {}", str(e))
-            return {}
-
-    def _get_trend_stats_by_key(self, trend_key):
-        """根据趋势键获取统计数据"""
-        try:
-            data = self.redis.hgetall(trend_key)
-            if not data:
-                return None
-
-            # 解析统计数据
-            stats = {
-                "total_requests": int(data.get("total_requests", 0)),
-                "active_users": 0,
-                "active_groups": 0,
-                "usage_types": {},
-            }
-
-            # 统计活跃用户和群组
-            user_set = set()
-            group_set = set()
-
-            for key, value in data.items():
-                if key.startswith("user:"):
-                    user_id = key.split(":")[1]
-                    user_set.add(user_id)
-                    stats["active_users"] = len(user_set)
-                elif key.startswith("group:"):
-                    group_id = key.split(":")[1]
-                    group_set.add(group_id)
-                    stats["active_groups"] = len(group_set)
-                elif key.startswith("usage_type:"):
-                    usage_type = key.split(":")[1]
-                    stats["usage_types"][usage_type] = int(value)
-
-            return stats
-
-        except Exception as e:
-            self._log_error("解析趋势统计数据失败: {}", str(e))
-            return None
-
-    def _set_expiry_for_stats_keys(self, keys_to_update):
-        """为统计键设置过期时间"""
-        # 计算到明天凌晨的秒数
-        seconds_until_tomorrow = self._get_seconds_until_tomorrow()
-
-        # 为所有存在的键设置过期时间
-        for key in keys_to_update.values():
-            if self.redis.exists(key):
-                self.redis.expire(key, seconds_until_tomorrow)
-
-    def _should_process_request(
-        self, event: AstrMessageEvent, req: ProviderRequest
-    ) -> bool:
-        """检查是否应该处理请求（不再调用 stop_event，由调用者决定）"""
-        if not self._validate_redis_connection():
-            return False
-
-        if not req.prompt.strip() or self._should_skip_message(event.message_str):
-            return False
-
-        return True
-
-    def _is_exempt_user(self, user_id: int) -> bool:
-        """检查用户是否为豁免用户"""
-        return str(user_id) in self.config["limits"]["exempt_users"]
-
-    def _get_usage_info(self, user_id: int, group_id: int | None) -> tuple:
-        """
-        获取使用信息（使用次数和限制）
-
-        根据用户ID和群组ID获取当前的使用情况信息，包括：
-        - 当前使用次数
-        - 限制次数
-        - 使用类型（个人/群组共享/个人独立）
-
-        参数：
-            user_id: 用户ID
-            group_id: 群组ID（可选）
-
-        返回：
-            tuple: (使用次数, 限制次数, 使用类型描述)
-        """
-        with self.config_loader.lock:
-            limit = self._get_user_limit(user_id, group_id)
-
-            if group_id is not None:
-                group_mode = self._get_group_mode(group_id)
-                if group_mode == "shared":
-                    usage = self._get_group_usage(group_id)
-                    usage_type = "群组共享"
-                else:
-                    usage = self._get_user_usage(user_id, group_id)
-                    usage_type = "个人独立"
-            else:
-                usage = self._get_user_usage(user_id, group_id)
-                usage_type = "个人"
-
-            return usage, limit, usage_type
-
-    async def _handle_abuse_detected(
-        self, event: AstrMessageEvent, user_id: int, abuse_result: dict
-    ):
-        """处理检测到的异常使用行为"""
-        try:
-            user_id_str = str(user_id)
-            current_time = time.time()
-
-            # 检查是否在冷却时间内（避免重复通知）
-            if user_id_str in self.notified_users:
-                last_notification_time = self.notified_users[user_id_str]
-                if current_time - last_notification_time < self.notification_cooldown:
-                    self._log_info("用户 {} 在冷却时间内，跳过重复通知", user_id_str)
-                    event.stop_event()
-                    return
-
-            # 自动限制用户
-            block_info = await self._block_user_for_abuse(user_id_str, abuse_result)
-
-            # 发送限制通知（如果不在冷却时间内）
-            user_name = event.get_sender_name()
-            block_message = self._format_block_notification(
-                user_name, abuse_result, block_info
-            )
-
-            if event.get_message_type() == MessageType.GROUP_MESSAGE:
-                await event.send(
-                    MessageChain().at(user_name, user_id).message(block_message)
-                )
-            else:
-                await event.send(MessageChain().message(block_message))
-
-            # 记录通知时间
-            self.notified_users[user_id_str] = current_time
-
-            # 记录异常检测日志
-            self._log_warning(
-                "检测到用户 {} 异常使用行为：{}，已自动限制 {} 秒",
-                user_id_str,
-                abuse_result["reason"],
-                block_info["duration"],
-            )
-
-            # 通知管理员（如果启用且不在冷却时间内）
-            if self.admin_notification_enabled:
-                if user_id_str in self.notified_admins:
-                    last_admin_notification_time = self.notified_admins[user_id_str]
-                    if (
-                        current_time - last_admin_notification_time
-                        < self.notification_cooldown
-                    ):
-                        self._log_info("管理员通知在冷却时间内，跳过重复通知")
-                    else:
-                        await self._notify_admins_about_block(
-                            user_id_str, abuse_result["reason"], block_info["duration"]
-                        )
-                        self.notified_admins[user_id_str] = current_time
-                else:
-                    await self._notify_admins_about_block(
-                        user_id_str, abuse_result["reason"], block_info["duration"]
+        except asyncio.TimeoutError:
+            logger.warning("[daily_limit] Page 请求未在期限内结束，强制关闭存储")
+        await self.store.close()
+        logger.info("[daily_limit] 插件已终止")
+
+    async def _maintenance_loop(self) -> None:
+        """Batch cleanup of expired blocks and stale buckets/history."""
+        while self.ready:
+            try:
+                await self.store.cleanup_expired_blocks(time.time())
+                if self.migration_state != migration_mod.STATE_PENDING:
+                    now = datetime.datetime.now()
+                    keep_cycles = self.stats.cycle_list(
+                        self._retention_days(), now, max_days=365
                     )
-                    self.notified_admins[user_id_str] = current_time
+                    current_cycle = self._rules.clock.cycle_date(now)
+                    if current_cycle not in keep_cycles:
+                        keep_cycles.append(current_cycle)
+                    keep_hourly_dates = list(
+                        dict.fromkeys([*keep_cycles, now.date().strftime("%Y-%m-%d")])
+                    )
+                    await self.store.cleanup_quota_buckets(keep_cycles)
+                    await self.store.cleanup_usage_history(
+                        keep_cycles, keep_hourly_dates=keep_hourly_dates
+                    )
+                await self.store.prune_audit(500)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - maintenance is best-effort
+                logger.warning(f"[daily_limit] 维护清理失败: {exc}")
+            await asyncio.sleep(6 * 3600)
 
-            event.stop_event()
+    def _retention_days(self) -> int:
+        raw = self.config.get("limits", {}).get("stats_retention_days", 30)
+        try:
+            days = int(raw)
+        except (TypeError, ValueError):
+            days = 30
+        return max(1, min(days, 365))
 
-        except Exception as e:
-            self._log_error("处理异常使用行为失败: {}", str(e))
-            # 即使处理失败，也要阻止请求继续
-            event.stop_event()
+    # ------------------------------------------------------------------
+    # rules snapshot
+    # ------------------------------------------------------------------
 
-    def _format_block_notification(
-        self, user_name: str, abuse_result: dict, block_info: dict
-    ) -> str:
-        """格式化限制通知消息"""
-        template = self.block_notification_template
+    def _publish_rules(self) -> None:
+        """Rebuild and publish the immutable snapshot from current config."""
+        snapshot = build_rules_snapshot(
+            self.config.get("limits", {}), self.config.get("security", {})
+        )
+        self._rules = snapshot
+        self.stats.rebind(snapshot)
+        for warning in snapshot.warnings:
+            logger.warning(f"[daily_limit] 规则解析: {warning}")
 
-        # 替换模板变量
-        message = template.replace("{user_name}", user_name)
-        message = message.replace("{reason}", abuse_result["reason"])
-        message = message.replace("{auto_block_duration}", str(block_info["duration"]))
-        message = message.replace(
-            "{duration}", str(block_info["duration"])
-        )  # 兼容两种占位符
+    @property
+    def rules(self) -> RulesSnapshot:
+        return self._rules
 
-        # 计算剩余时间
-        remaining_time = max(0, block_info["block_until"] - time.time())
-        minutes = int(remaining_time // 60)
-        seconds = int(remaining_time % 60)
-        message = message.replace("{remaining_time}", f"{minutes}分{seconds}秒")
+    # ------------------------------------------------------------------
+    # config editing (commands share one candidate-validate-save-publish path)
+    # ------------------------------------------------------------------
 
-        return message
+    async def _apply_config_edit(self, mutator, success_text: str) -> tuple[bool, str]:
+        """Apply one config edit atomically: mutate, revalidate, save,
+        publish. On any failure both ``self.config`` and ``self._rules``
+        are restored to their previous state.
 
-    async def _handle_limit_exceeded(
-        self,
-        event: AstrMessageEvent,
-        user_id: int,
-        group_id: int | None,
-        usage: int,
-        limit: int,
-    ):
-        """处理超过限制的情况"""
-        self._log_info("用户 {} 在群 {} 中已达到调用限制 {}", user_id, group_id, limit)
-
-        # 获取自定义消息配置
-        custom_messages = self.config["limits"].get("custom_messages", {})
-
-        # 检查是否启用了零使用次数提醒冷却
-        cooldown_enabled = custom_messages.get("zero_usage_reminder_enabled", True)
-
-        # 生成唯一标识符（用户ID + 群组ID）
-        user_key = f"{user_id}_{group_id}" if group_id else f"{user_id}_private"
-
-        # 如果启用了冷却，检查是否在冷却时间内
-        if cooldown_enabled:
-            current_time = time.time()
-            cooldown_time = custom_messages.get("zero_usage_reminder_cooldown", 300)
-
-            # 检查用户是否在冷却时间内
-            if user_key in self.zero_usage_notified_users:
-                last_notified_time = self.zero_usage_notified_users[user_key]
-                if current_time - last_notified_time < cooldown_time:
-                    # 在冷却时间内，不发送提醒
-                    self._log_info("用户 {} 在冷却时间内，跳过零使用次数提醒", user_key)
-                    event.stop_event()
-                    return
-
-        if group_id is not None:
-            user_name = event.get_sender_name()
-            # 使用群组ID作为群组名称，因为AstrMessageEvent没有get_group_name方法
-            group_name = f"群组({group_id})" or "群组"
-            group_mode = self._get_group_mode(group_id)
-
-            custom_message = self.message_builder.get_custom_zero_usage_message(
-                usage, limit, user_name, group_name, group_mode
-            )
-
-            await event.send(
-                MessageChain().at(user_name, user_id).message(custom_message)
-            )
-        else:
-            user_name = event.get_sender_name()
-            custom_message = self.message_builder.get_custom_zero_usage_message(
-                usage, limit, user_name, None, None
-            )
-            await event.send(MessageChain().message(custom_message))
-
-        # 记录提醒时间
-        if cooldown_enabled:
-            self.zero_usage_notified_users[user_key] = time.time()
-
-        event.stop_event()
-
-    async def _send_reminder(
-        self,
-        event: AstrMessageEvent,
-        user_id: int,
-        group_id: int | None,
-        remaining: int,
-    ):
-        """发送剩余次数提醒"""
-        if group_id is not None:
-            user_name = event.get_sender_name()
-            if self._get_group_mode(group_id) == "shared":
-                reminder_msg = f"💡 提醒：本群组剩余AI调用次数为 {remaining} 次"
-            else:
-                reminder_msg = f"💡 提醒：您在本群组剩余AI调用次数为 {remaining} 次"
-            await event.send(
-                MessageChain().at(user_name, user_id).message(reminder_msg)
-            )
-        else:
-            reminder_msg = f"💡 提醒：您剩余AI调用次数为 {remaining} 次"
-            await event.send(MessageChain().message(reminder_msg))
-
-    def _increment_usage(self, user_id: int, group_id: int | None):
+        Returns:
+            ``(ok, message)`` — chat commands render ``message`` either way.
         """
-        增加使用次数
+        async with self._edit_lock:
+            backup = copy.deepcopy(dict(self.config))
+            try:
+                mutator(self.config)
+                candidate = build_rules_snapshot(
+                    self.config.get("limits", {}), self.config.get("security", {})
+                )
+                self.config.save_config()
+            except ActionError as exc:
+                self.config.clear()
+                self.config.update(backup)
+                return False, str(exc)
+            except Exception as exc:  # noqa: BLE001 - report, restore old config
+                self.config.clear()
+                self.config.update(backup)
+                logger.error(f"[daily_limit] 配置保存失败: {exc}")
+                return False, f"❌ 保存失败，已保留原配置：{exc}"
+            self._rules = candidate
+            self.stats.rebind(candidate)
+            return True, success_text
 
-        根据群组模式智能增加使用次数：
-        - 共享模式：增加群组使用次数
-        - 独立模式：增加用户在该群组的使用次数
-        - 私聊：增加用户个人使用次数
-
-        参数：
-            user_id: 用户ID
-            group_id: 群组ID（可选，为None时表示私聊）
-        """
-        if group_id is not None:
-            group_mode = self._get_group_mode(group_id)
-            if group_mode == "shared":
-                self._increment_group_usage(group_id)
-            else:
-                self._increment_user_usage(user_id, group_id)
-        else:
-            self._increment_user_usage(user_id, group_id)
+    # ------------------------------------------------------------------
+    # LLM request hook — the core quota path
+    # ------------------------------------------------------------------
 
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        """One decision per request: exempt → skip → block → admit.
+
+        Note: an empty ``req.prompt`` (image/attachment messages) no longer
+        blocks the event — the framework decides whether media is worth a
+        model call; it still counts against quota once admitted.
         """
-        处理LLM请求事件
-
-        这是插件的核心事件处理函数，负责：
-        - 验证请求是否应该处理
-        - 检查用户权限和限制
-        - 检测异常使用行为（防刷机制）
-        - 记录使用情况
-        - 处理超过限制的情况
-        - 发送提醒消息
-
-        参数：
-            event: AstrMessageEvent对象，包含消息事件信息
-            req: ProviderRequest对象，包含LLM请求信息
-
-        返回：
-            bool: 是否允许继续处理请求
-        """
-        # Complete quota reads and writes under the reload lock, without awaiting
-        # a message send while a WebUI worker is waiting to publish configuration.
-        with self.config_loader.lock:
-            decision, details = self._prepare_llm_request(event, req)
-
-        if decision in ("exempt", "skip"):
-            return decision == "exempt"
-        if decision == "abuse":
-            user_id, abuse_result = details
-            await self._handle_abuse_detected(event, user_id, abuse_result)
-            return False
-        user_id, group_id, usage, limit = details
-        if decision == "exceeded":
-            await self._handle_limit_exceeded(event, user_id, group_id, usage, limit)
-            return False
-        remaining = limit - usage
-        if remaining in [1, 3, 5]:
-            await self._send_reminder(event, user_id, group_id, remaining)
-        return True
-
-    def _prepare_llm_request(self, event, req):
-        """Decide and count one request against a complete configuration."""
-        user_id = event.get_sender_id()
-
-        # 豁免用户检查 - 提前到最前面，确保豁免用户不受任何限制
-        if self._is_exempt_user(user_id):
-            return "exempt", ()
-
-        # 基础检查（_should_process_request 不再调用 stop_event）
-        if not self._should_process_request(event, req):
+        if not self.ready:
             event.stop_event()
-            return "skip", ()
+            return
+        rules = self.rules
+        now = datetime.datetime.now()
+        now_ts = time.time()
+        user_id = str(event.get_sender_id())
 
-        # Legacy usage helpers turn Redis errors into zero. Validate migration
-        # first so an unmappable counter cannot silently grant a fresh budget.
-        if self.time_period_mgr.get_current_time_period() is not None:
-            try:
-                self.time_period_mgr.ensure_legacy_counts()
-            except Exception as error:  # noqa: BLE001 -- fail closed for every migration/backend error
-                self._log_error("迁移旧时段计数失败，拒绝请求: {}", str(error))
-                event.stop_event()
-                return "skip", ()
+        if rules.is_exempt(user_id):
+            return
 
-        # 防刷机制检测（如果启用）
-        if self.anti_abuse_enabled:
-            abuse_result = self._detect_abuse_behavior(user_id, time.time())
-            if abuse_result["is_abuse"]:
-                # 检测到异常使用行为，自动限制用户
-                return "abuse", (user_id, abuse_result)
+        if rules.skip_message(event.message_str):
+            # Preserved semantics: intercepted and not counted.
+            event.stop_event()
+            return
 
-        # 获取群组信息
+        if self.migration_state == migration_mod.STATE_PENDING:
+            event.stop_event()
+            await self._safe_send_plain(
+                event,
+                "📅 每日调用限制插件已升级，但历史额度数据尚未迁移确认。\n"
+                "请联系管理员执行 /limit migration status 查看迁移指引；"
+                "在完成确认前请求不会被记账放行。",
+            )
+            return
+
         group_id = None
         if event.get_message_type() == MessageType.GROUP_MESSAGE:
-            group_id = event.get_group_id()
+            group_id = str(event.get_group_id())
 
-        # 获取使用信息
-        usage, limit, usage_type = self._get_usage_info(user_id, group_id)
+        # 1. Persisted block enforcement (independent of the detector).
+        try:
+            block = await self.guard.active_block(user_id, now_ts)
+        except StorageError as exc:
+            logger.error(f"[daily_limit] 封禁状态读取失败，拒绝请求: {exc}")
+            event.stop_event()
+            await self._safe_send_plain(
+                event,
+                "⚠️ 额度存储暂不可用，本次请求未记账，已按安全策略拒绝。请稍后再试。",
+            )
+            return
+        if block is not None:
+            event.stop_event()
+            remaining = max(0.0, block.block_until - now_ts)
+            await self._send_to_event(
+                event,
+                user_id,
+                render.build_block_notification(
+                    rules.security.block_notification_template,
+                    event.get_sender_name(),
+                    block.reason,
+                    rules.security.auto_block_duration,
+                    remaining,
+                ),
+            )
+            return
 
-        # 检查限制
-        if usage >= limit:
-            return "exceeded", (user_id, group_id, usage, limit)
+        # 2. Detection (only when enabled; failures never deny).
+        if rules.security.anti_abuse_enabled:
+            verdict = await self.guard.observe(user_id, rules.security, now_ts)
+            if verdict.is_abuse:
+                event.stop_event()
+                try:
+                    block_info = await self.guard.block_user(
+                        user_id,
+                        verdict.reason,
+                        rules.security.auto_block_duration,
+                        now_ts,
+                    )
+                except StorageError as exc:
+                    logger.error(f"[daily_limit] 写入封禁状态失败，仍拦截请求: {exc}")
+                    await self._safe_send_plain(
+                        event,
+                        "⚠️ 检测到异常请求，当前存储暂不可用，已按安全策略拒绝本次请求。",
+                    )
+                    return
+                await self._send_to_event(
+                    event,
+                    user_id,
+                    render.build_block_notification(
+                        rules.security.block_notification_template,
+                        event.get_sender_name(),
+                        verdict.reason,
+                        block_info.duration,
+                        block_info.duration,
+                    ),
+                )
+                await self._notify_abuse(user_id, verdict.reason, block_info, rules)
+                return
 
-        # 增加使用次数
-        self._increment_usage(user_id, group_id)
-        self._record_usage(user_id, group_id, "llm_request")
+        # 3. Atomic admit; storage failures fail closed with a clear notice.
+        try:
+            decision = await self.quota.admit_request(rules, user_id, group_id, now)
+        except StorageError as exc:
+            logger.error(f"[daily_limit] 记账失败，拒绝请求: {exc}")
+            event.stop_event()
+            await self._safe_send_plain(
+                event,
+                "⚠️ 额度存储暂不可用，本次请求未记账，已按安全策略拒绝。请稍后再试。",
+            )
+            return
 
-        return "allow", (user_id, group_id, usage, limit)
+        if decision.outcome == EXCEEDED:
+            await self._handle_exceeded(event, decision, user_id, group_id, rules)
+            return
+
+        if decision.remaining in REMAINDER_ALERTS:
+            await self._send_to_event(
+                event,
+                user_id,
+                render.build_reminder_text(
+                    decision.in_shared_group, decision.remaining
+                ),
+            )
+
+    async def _handle_exceeded(
+        self,
+        event: AstrMessageEvent,
+        decision,
+        user_id: str,
+        group_id: str | None,
+        rules: RulesSnapshot,
+    ) -> None:
+        """Deny with the configured template and a cooldown per target."""
+        event.stop_event()
+        throttle_key = f"{user_id}_{group_id}" if group_id else f"{user_id}_private"
+        cooldown_enabled = rules.display.zero_usage_reminder_enabled
+        cooldown = rules.display.zero_usage_reminder_cooldown
+        now_ts = time.time()
+        if cooldown_enabled and not self._exceed_throttle.ready(
+            throttle_key, cooldown, now_ts
+        ):
+            return
+
+        await self._send_to_event(
+            event,
+            user_id,
+            render.build_exceeded_message(rules, decision, event.get_sender_name()),
+        )
+        if cooldown_enabled:
+            self._exceed_throttle.mark(throttle_key, now_ts)
+
+    async def _safe_send_plain(self, event: AstrMessageEvent, text: str) -> None:
+        """Send a plain notice inside a hook without letting send failures escape."""
+        try:
+            await event.send(MessageChain().message(text))
+        except Exception as exc:  # noqa: BLE001 - denial already happened
+            logger.warning(f"[daily_limit] 发送提示失败（拦截仍生效）: {exc}")
+
+    async def _send_to_event(
+        self, event: AstrMessageEvent, user_id: str, text: str
+    ) -> None:
+        """Send inside a hook: group messages @mention the user."""
+        try:
+            if event.get_message_type() == MessageType.GROUP_MESSAGE:
+                await event.send(
+                    MessageChain().at(event.get_sender_name(), user_id).message(text)
+                )
+            else:
+                await event.send(MessageChain().message(text))
+        except Exception as exc:  # noqa: BLE001 - denial already happened
+            logger.warning(f"[daily_limit] 发送提示失败（拦截仍生效）: {exc}")
+
+    async def _notify_abuse(
+        self, user_id: str, reason: str, block_info, rules: RulesSnapshot
+    ) -> None:
+        """Admin notice with cooldown over explicit UMOs only."""
+        security = rules.security
+        if not security.admin_notification_enabled or not security.admin_notify_umos:
+            return
+        if not self._notice_throttle.ready(
+            user_id, security.notification_cooldown, time.time()
+        ):
+            return
+        await notify_admins(
+            self.context,
+            security.admin_notify_umos,
+            build_block_notice(user_id, reason, block_info.duration),
+        )
+        self._notice_throttle.mark(user_id, time.time())
+
+    # ------------------------------------------------------------------
+    # Page API lease
+    # ------------------------------------------------------------------
+
+    async def handle_page_request(self, endpoint: str):
+        """Serve one Page request while holding a lifecycle lease."""
+        self._page_leases += 1
+        self._leases_drained.clear()
+        try:
+            return await page_mod.dispatch_page_request(self, endpoint)
+        finally:
+            self._page_leases -= 1
+            if self._page_leases == 0:
+                self._leases_drained.set()
+
+    # ------------------------------------------------------------------
+    # user commands
+    # ------------------------------------------------------------------
 
     @filter.command("limit_status")
     async def limit_status(self, event: AstrMessageEvent):
-        """用户查看当前使用状态"""
-        with self.config_loader.lock:
-            user_id = event.get_sender_id()
-            group_id = (
-                event.get_group_id()
-                if event.get_message_type() == MessageType.GROUP_MESSAGE
-                else None
-            )
-
-            # 检查是否允许普通用户查询使用限制
-            allow_normal_check = self.config["limits"].get(
-                "allow_normal_users_check_limit", True
-            )
-
-            # 如果不允许普通用户查询，检查用户是否是管理员
-            # 注意：这里的管理员检查逻辑是简单示例，实际项目中可能需要更复杂的权限检查
-            if not allow_normal_check:
-                # 这里假设只有在admin_users列表中的用户才能查询
-                if str(user_id) not in self.admin_users:
-                    event.set_result(MessageEventResult().message("您没有权限查询使用限制"))
-                    return
-
-            # 检查使用状态
-            limit = self._get_user_limit(user_id, group_id)
-            time_period_limit = self.time_period_mgr.get_current_time_period_limit()
-            current_time_str = datetime.datetime.now().strftime("%H:%M")
-
-            # 首先检查用户是否被豁免（优先级最高）
-            if str(user_id) in self.config["limits"]["exempt_users"]:
-                status_msg = self.message_builder.build_exempt_user_status(
-                    user_id, group_id, time_period_limit, current_time_str
+        """查看当前使用状态"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        rules = self.rules
+        user_id = str(event.get_sender_id())
+        group_id = (
+            str(event.get_group_id())
+            if event.get_message_type() == MessageType.GROUP_MESSAGE
+            else None
+        )
+        allow_normal = self.config.get("limits", {}).get(
+            "allow_normal_users_check_limit", True
+        )
+        if not allow_normal and not event.is_admin():
+            event.set_result(MessageEventResult().message("您没有权限查询使用限制"))
+            return
+        if self.migration_state == migration_mod.STATE_PENDING:
+            event.set_result(
+                MessageEventResult().message(
+                    "历史额度数据尚未迁移确认，暂无法显示状态。"
+                    "管理员可执行 /limit migration status 查看指引。"
                 )
-                if group_id is not None and self._get_group_mode(group_id) == "shared":
-                    # Display the group's budget, independently of personal exemption
-                    # and user-specific overrides. Active periods use their own counter.
-                    group_limit = (
-                        time_period_limit if time_period_limit is not None
-                        else self.group_limits.get(
-                            str(group_id), self.config["limits"]["default_daily_limit"]
-                        )
-                    )
-                    group_status = self.message_builder.build_shared_group_status(
-                        user_id, group_id, group_limit,
-                        self.message_builder.get_reset_time(),
-                    )
-                    status_msg += "\n\n" + group_status
-            else:
-                reset_time = self.message_builder.get_reset_time()
-
-                # 根据群组模式显示正确的状态信息
-                if group_id is not None:
-                    group_mode = self._get_group_mode(group_id)
-                    if group_mode == "shared":
-                        status_msg = self.message_builder.build_shared_group_status(
-                            user_id, group_id, limit, reset_time
-                        )
-                    else:
-                        status_msg = self.message_builder.build_individual_group_status(
-                            user_id, group_id, limit, reset_time
-                        )
-                else:
-                    status_msg = self.message_builder.build_private_status(
-                        user_id, group_id, limit, reset_time
-                    )
-
-                # 添加时间段限制信息
-                status_msg = self.message_builder.add_time_period_info(
-                    status_msg, user_id, group_id, time_period_limit, current_time_str
-                )
-
-            event.set_result(MessageEventResult().message(status_msg))
+            )
+            return
+        try:
+            view = await self.quota.status_view(
+                rules, user_id, group_id, datetime.datetime.now()
+            )
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
+        event.set_result(
+            MessageEventResult().message(render.build_status_message(rules, view))
+        )
 
     @filter.command("限制帮助")
     async def limit_help_all(self, event: AstrMessageEvent):
         """显示本插件所有指令及其帮助信息"""
-        help_msg = (
-            f"🚀 日调用限制插件 {self.plugin_version} - 完整指令帮助\n"
-            "═════════════════════════\n\n"
-            "👤 用户指令（所有人可用）：\n"
-            "├── /limit_status - 查看您今日的使用状态和剩余次数\n"
-            "└── /限制帮助 - 显示本帮助信息\n\n"
-            "👨‍💼 管理员指令（仅管理员可用）：\n"
-            "├── /limit help - 显示详细管理员帮助信息\n"
-            "├── /limit set <用户ID> <次数> - 设置特定用户的每日限制次数\n"
-            "├── /limit setgroup <次数> - 设置当前群组的每日限制次数\n"
-            "├── /limit setmode <shared|individual> - 设置群组使用模式（共享/独立）\n"
-            "├── /limit getmode - 查看当前群组使用模式\n"
-            "├── /limit exempt <用户ID> - 将用户添加到豁免列表（不受限制）\n"
-            "├── /limit unexempt <用户ID> - 将用户从豁免列表移除\n"
-            "├── /limit list_user - 列出所有用户特定限制\n"
-            "├── /limit list_group - 列出所有群组特定限制\n"
-            "├── /limit stats - 查看今日使用统计信息\n"
-            "├── /limit history [用户ID] [天数] - 查询使用历史记录\n"
-            "├── /limit analytics [日期] - 多维度统计分析\n"
-            "├── /limit top [数量] - 查看使用次数排行榜\n"
-            "├── /limit status - 检查插件状态和健康状态\n"
-            "├── /limit reset <用户ID|all> - 重置用户或全部使用次数\n"
-            "├── /limit reset group <群组ID> - 重置群组共享与成员日计数\n"
-            "└── /limit skip_patterns - 管理忽略处理的模式配置\n\n"
-            "⏰ 时间段限制命令：\n"
-            "├── /limit timeperiod list - 列出所有时间段限制配置\n"
-            "├── /limit timeperiod add <开始时间> <结束时间> <次数> - 添加时间段限制\n"
-            "├── /limit timeperiod remove <索引> - 删除时间段限制\n"
-            "├── /limit timeperiod enable <索引> - 启用时间段限制\n"
-            "└── /limit timeperiod disable <索引> - 禁用时间段限制\n\n"
-            "\n🕐 重置时间管理命令：\n"
-            "├── /limit resettime get - 查看当前重置时间\n"
-            "├── /limit resettime set <时间> - 设置每日重置时间\n"
-            "│   示例：/limit resettime set 06:00 - 设置为早上6点重置\n"
-            "└── /limit resettime reset - 重置为默认时间（00:00）\n"
-            "🔧 忽略模式管理命令：\n"
-            "├── /limit skip_patterns list - 查看当前忽略模式\n"
-            "├── /limit skip_patterns add <模式> - 添加忽略模式\n"
-            "├── /limit skip_patterns remove <模式> - 移除忽略模式\n"
-            "└── /limit skip_patterns reset - 重置为默认模式\n\n"
-            "💡 核心功能特性：\n"
-            "✅ 智能限制系统：多级权限管理，支持用户、群组、豁免用户三级体系\n"
-            "✅ 时间段限制：支持按时间段设置不同的调用限制（豁免用户除外）\n"
-            "✅ 群组协作模式：支持共享模式（群组共享次数）和独立模式（成员独立次数）\n"
-            "✅ 数据监控分析：实时监控、使用统计、排行榜和状态监控\n"
-            "✅ 使用记录：详细记录每次调用，支持历史查询和统计分析\n"
-            "✅ 自定义忽略模式：可配置需要忽略处理的消息前缀\n\n"
-            "🎯 优先级规则（从高到低）：\n"
-            "1️⃣ 🏆 豁免用户 - 完全不受限制且不计数（白名单用户）\n"
-            "2️⃣ ⏰ 时间段限制 - 对非豁免用户优先生效\n"
-            "3️⃣ 👤 用户特定限制 - 针对单个用户的个性化设置\n"
-            "4️⃣ 👥 群组特定限制 - 针对整个群组的统一设置\n"
-            "5️⃣ ⚙️ 默认限制 - 全局默认设置（兜底规则）\n\n"
-            "📊 使用模式说明：\n"
-            "• 🔄 共享模式：群组内所有成员共享使用次数（默认模式）\n"
-            "   └── 适合小型团队协作，统一管理使用次数\n"
-            "• 👤 独立模式：群组内每个成员有独立的使用次数\n"
-            "   └── 适合大型团队，成员间互不影响\n\n"
-            "🔔 智能提醒：\n"
-            "• 📢 剩余次数提醒：当剩余1、3、5次时会自动提醒\n"
-            "• 📊 使用状态监控：实时监控使用情况，防止滥用\n\n"
-            "📝 使用提示：\n"
-            "• 普通用户可使用 /limit_status 查看自己的使用状态\n"
-            "• 管理员可使用 /limit help 查看详细管理命令\n"
-            "• 时间段限制优先于其他限额规则，豁免用户不受影响\n"
-            "• 默认忽略模式：#、*（可自定义添加）\n\n"
-            f"📝 版本信息：{self.plugin_version} | 原作者：left666 | 维护：车厘子小樱 (Sakura520222)\n"
-            "═════════════════════════"
+        event.set_result(
+            MessageEventResult().message(
+                f"🚀 日调用限制插件 {self.plugin_version} - 指令帮助\n"
+                "═════════════════════════\n\n"
+                "👤 用户指令（所有人可用）：\n"
+                "├── /limit_status - 查看您当前的使用状态和剩余次数\n"
+                "└── /限制帮助 - 显示本帮助信息\n\n"
+                "👨‍💼 管理指令（/limit help 查看完整管理列表）：\n"
+                f"└── 管理界面：{PAGE_HINT}\n"
+                "（配置编辑请在 WebUI 的插件配置页进行）\n\n"
+                "🎯 优先级规则：豁免 > 时间段 > 优先用户 > 用户专属 > 群组专属 > 默认\n"
+                "📊 共享模式按群计数；独立模式按成员计数；私聊按个人计数。"
+            )
         )
 
-        event.set_result(MessageEventResult().message(help_msg))
+    # ------------------------------------------------------------------
+    # admin command group
+    # ------------------------------------------------------------------
 
     @filter.command_group("limit")
     def limit_command_group(self):
-        """限制命令组"""
-        pass
-
-    def _get_default_messages(self) -> dict:
-        """获取默认消息配置（代理方法）"""
-        return self.messages_handler.get_default_messages()
-
-    def _get_valid_message_types(self) -> list:
-        """获取有效的消息类型列表（代理方法）"""
-        return self.messages_handler.get_valid_message_types()
-
-    def _validate_message_content(self, msg_type: str, msg_content: str) -> bool:
-        """验证消息内容格式（代理方法）"""
-        return self.messages_handler.validate_message_content(msg_type, msg_content)
-
-    async def _handle_messages_help(self, event: AstrMessageEvent) -> None:
-        """处理消息配置帮助命令（代理方法）"""
-        await self.messages_handler.handle_messages_help(event)
-
-    async def _handle_messages_list(self, event: AstrMessageEvent) -> None:
-        """处理消息列表命令（代理方法）"""
-        await self.messages_handler.handle_messages_list(event)
-
-    async def _handle_messages_set(self, event: AstrMessageEvent, args: list) -> None:
-        """处理消息设置命令（代理方法）"""
-        await self.messages_handler.handle_messages_set(event, args)
-
-    async def _handle_messages_reset(self, event: AstrMessageEvent, args: list) -> None:
-        """处理消息重置命令（代理方法）"""
-        await self.messages_handler.handle_messages_reset(event, args)
-
-    async def _handle_messages_reset_all(self, event: AstrMessageEvent) -> None:
-        """处理重置所有消息命令（代理方法）"""
-        await self.messages_handler.handle_messages_reset_all(event)
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("messages")
-    async def limit_messages(self, event: AstrMessageEvent):
-        """管理自定义提醒消息配置（仅管理员）"""
-        args = event.message_str.strip().split()
-
-        # 检查命令格式：/limit messages [action] [type] [message]
-        if len(args) < 3:
-            await self._handle_messages_help(event)
-            return
-
-        action = args[2]
-
-        if action == "list":
-            await self._handle_messages_list(event)
-        elif action == "set" and len(args) > 4:
-            await self._handle_messages_set(event, args)
-        elif action == "reset" and len(args) > 3:
-            await self._handle_messages_reset(event, args)
-        elif action == "reset_all":
-            await self._handle_messages_reset_all(event)
-        else:
-            event.set_result(
-                MessageEventResult().message(
-                    "无效的命令格式，请使用 /limit messages 查看帮助"
-                )
-            )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("skip_patterns")
-    async def limit_skip_patterns(self, event: AstrMessageEvent):
-        """管理忽略模式配置（仅管理员）"""
-        with self.config_loader.lock:
-            args = event.message_str.strip().split()
-
-            # 检查命令格式：/limit skip_patterns [action] [pattern]
-            if len(args) < 3:
-                # 显示当前忽略模式和帮助信息
-                patterns_str = ", ".join([f'"{pattern}"' for pattern in self.skip_patterns])
-                event.set_result(
-                    MessageEventResult().message(
-                        f"当前忽略模式：{patterns_str}\n"
-                        f"使用方式：/limit skip_patterns list - 查看当前模式\n"
-                        f"使用方式：/limit skip_patterns add <模式> - 添加忽略模式\n"
-                        f"使用方式：/limit skip_patterns remove <模式> - 移除忽略模式\n"
-                        f"使用方式：/limit skip_patterns reset - 重置为默认模式"
-                    )
-                )
-                return
-
-            action = args[2]
-
-            if action == "list":
-                # 显示当前忽略模式
-                patterns_str = ", ".join([f'"{pattern}"' for pattern in self.skip_patterns])
-                event.set_result(
-                    MessageEventResult().message(f"当前忽略模式：{patterns_str}")
-                )
-
-            elif action == "add" and len(args) > 3:
-                # 添加忽略模式
-                pattern = args[3]
-                if pattern in self.skip_patterns:
-                    event.set_result(
-                        MessageEventResult().message(f"忽略模式 '{pattern}' 已存在")
-                    )
-                else:
-                    self.skip_patterns.append(pattern)
-                    # 保存到配置文件
-                    self.config["limits"]["skip_patterns"] = self.skip_patterns
-                    self.config.save_config()
-                    event.set_result(
-                        MessageEventResult().message(f"已添加忽略模式：'{pattern}'")
-                    )
-
-            elif action == "remove" and len(args) > 3:
-                # 移除忽略模式
-                pattern = args[3]
-                if pattern in self.skip_patterns:
-                    self.skip_patterns.remove(pattern)
-                    # 保存到配置文件
-                    self.config["limits"]["skip_patterns"] = self.skip_patterns
-                    self.config.save_config()
-                    event.set_result(
-                        MessageEventResult().message(f"已移除忽略模式：'{pattern}'")
-                    )
-                else:
-                    event.set_result(
-                        MessageEventResult().message(f"忽略模式 '{pattern}' 不存在")
-                    )
-
-            elif action == "reset":
-                # 重置为默认模式
-                self.skip_patterns = ["@所有人", "#"]
-                # 保存到配置文件
-                self.config["limits"]["skip_patterns"] = self.skip_patterns
-                self.config.save_config()
-                event.set_result(
-                    MessageEventResult().message("已重置忽略模式为默认值：'@所有人', '#'")
-                )
-
-            else:
-                event.set_result(
-                    MessageEventResult().message(
-                        "无效的命令格式，请使用 /limit skip_patterns 查看帮助"
-                    )
-                )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("resettime")
-    async def limit_resettime(self, event: AstrMessageEvent):
-        """管理每日重置时间配置（仅管理员）"""
-        with self.config_loader.lock:
-            args = event.message_str.strip().split()
-
-            # 检查命令格式：/limit resettime [action] [time]
-            if len(args) < 3:
-                # 显示当前重置时间配置和帮助信息
-                current_reset_time = self.config["limits"].get("daily_reset_time", "00:00")
-
-                help_msg = "🕐 每日重置时间配置管理\n"
-                help_msg += "═══════════════════\n\n"
-                help_msg += f"当前重置时间：{current_reset_time}\n\n"
-                help_msg += "使用方式：\n"
-                help_msg += "/limit resettime get - 查看当前重置时间\n"
-                help_msg += "/limit resettime set <时间> - 设置每日重置时间\n"
-                help_msg += "/limit resettime reset - 重置为默认时间（00:00）\n\n"
-                help_msg += "时间格式说明：\n"
-                help_msg += "• 格式：HH:MM（24小时制）\n"
-                help_msg += "• 示例：/limit resettime set 06:00 - 设置为早上6点重置\n"
-                help_msg += (
-                    "• 示例：/limit resettime set 23:59 - 设置为晚上11点59分重置\n\n"
-                )
-                help_msg += "💡 功能说明：\n"
-                help_msg += "• 每日重置时间决定了使用次数何时清零\n"
-                help_msg += "• 默认重置时间为凌晨00:00\n"
-                help_msg += "• 设置后，所有用户和群组的使用次数将在指定时间重置\n"
-
-                event.set_result(MessageEventResult().message(help_msg))
-                return
-
-            action = args[2]
-
-            if action == "get":
-                # 查看当前重置时间
-                current_reset_time = self.config["limits"].get("daily_reset_time", "00:00")
-                next_reset_time = self._get_reset_time()
-                seconds_until_reset = self._get_seconds_until_tomorrow()
-
-                # 计算距离下次重置的时间
-                hours_until_reset = seconds_until_reset // 3600
-                minutes_until_reset = (seconds_until_reset % 3600) // 60
-
-                status_msg = "🕐 当前重置时间配置\n"
-                status_msg += "═══════════════════\n\n"
-                status_msg += f"• 当前重置时间：{current_reset_time}\n"
-                status_msg += f"• 下次重置时间：{next_reset_time}\n"
-                status_msg += (
-                    f"• 距离下次重置：{hours_until_reset}小时{minutes_until_reset}分钟\n"
-                )
-
-                event.set_result(MessageEventResult().message(status_msg))
-
-            elif action == "set" and len(args) > 3:
-                # 设置重置时间
-                new_time = args[3]
-
-                # 验证时间格式
-                try:
-                    # 使用现有的时间格式验证方法
-                    parsed_time = self._parse_time_string(new_time)
-                    if parsed_time is None or parsed_time.strftime("%H:%M") != new_time:
-                        event.set_result(
-                            MessageEventResult().message(
-                                f"❌ 时间格式错误：{new_time}\n请使用 HH:MM 格式（24小时制）\n示例：06:00、23:59"
-                            )
-                        )
-                        return
-
-                    # 保存配置
-                    self.config["limits"]["daily_reset_time"] = new_time
-                    self.config.save_config()
-
-                    # 重新验证配置
-                    self._validate_daily_reset_time()
-
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"✅ 已设置每日重置时间为 {new_time}\n\n下次重置将在 {self._get_reset_time()} 进行"
-                        )
-                    )
-
-                except Exception as e:
-                    self._log_error("设置重置时间失败: {}", str(e))
-                    event.set_result(
-                        MessageEventResult().message(f"❌ 设置重置时间失败：{str(e)}")
-                    )
-
-            elif action == "reset":
-                # 重置为默认时间
-                if "daily_reset_time" in self.config["limits"]:
-                    del self.config["limits"]["daily_reset_time"]
-                    self.config.save_config()
-
-                    # 重新验证配置
-                    self._validate_daily_reset_time()
-
-                    event.set_result(
-                        MessageEventResult().message("✅ 已重置每日重置时间为默认值 00:00")
-                    )
-                else:
-                    event.set_result(
-                        MessageEventResult().message("✅ 当前已使用默认重置时间 00:00")
-                    )
-
-            else:
-                event.set_result(
-                    MessageEventResult().message(
-                        "❌ 无效的命令格式，请使用 /limit resettime 查看帮助"
-                    )
-                )
+        """限制管理命令组"""
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("help")
     async def limit_help(self, event: AstrMessageEvent):
-        """显示详细帮助信息（仅管理员）"""
-        help_msg = self.help_manager.build_full_help()
-        event.set_result(MessageEventResult().message(help_msg))
+        """显示详细管理帮助信息（仅管理员）"""
+        event.set_result(
+            MessageEventResult().message(
+                "🛠️ 管理指令一览\n"
+                "══════════════\n"
+                "规则设置：set <用户ID> <次数> | setgroup <次数>\n"
+                "  setmode <shared|individual> | getmode\n"
+                "名单：exempt/unexempt/priority/unpriority <用户ID>\n"
+                "列表：list_user/list_group/list_exempt/list_priority\n"
+                "文本规则：skip_patterns list|add|remove|reset\n"
+                "  timeperiod list/add/remove/enable/disable/resetperiod\n"
+                "  resettime get/set/reset | messages list/set/reset/reset_all\n"
+                "统计：stats | history [用户ID] [天数] | trends day|week|month\n"
+                "  analytics [日期] | top [数量] | status\n"
+                "重置：reset all | reset <用户ID> [period] | reset group <群组ID>\n"
+                "防刷：security status/enable/disable/config/blocklist/unblock/stats\n"
+                "迁移：migration status/fresh/import <快照路径>\n"
+                "其他：version | checkupdate | domain\n\n"
+                f"配置编辑页：{PAGE_HINT}"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("set")
     async def limit_set(
         self, event: AstrMessageEvent, user_id: str = None, limit: int = None
     ):
-        """设置特定用户的限制（仅管理员）"""
+        """设置特定用户的每日限制（仅管理员）"""
+        if user_id is None or limit is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit set <用户ID> <次数>")
+            )
+            return
+        uid = str(user_id).strip()
+        if not uid or ":" in uid or any(c.isspace() for c in uid):
+            event.set_result(
+                MessageEventResult().message("用户ID格式无效（不能包含冒号或空白）")
+            )
+            return
+        if limit < 0:
+            event.set_result(MessageEventResult().message("限制次数必须大于或等于0"))
+            return
 
-        with self.config_loader.lock:
-            if user_id is None or limit is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit set <用户ID> <次数>")
-                )
-                return
+        def mutate(config):
+            limits = self._limits_text_map(config, "user_limits")
+            limits[uid] = int(limit)
+            config.setdefault("limits", {})["user_limits"] = serialize_id_limit_lines(
+                limits
+            )
 
-            try:
-                limit = int(limit)
-                if limit < 0:
-                    event.set_result(
-                        MessageEventResult().message("限制次数必须大于或等于0")
-                    )
-                    return
-
-                self.user_limits[user_id] = limit
-                self._save_user_limit(user_id, limit)
-
-                event.set_result(
-                    MessageEventResult().message(
-                        f"已设置用户 {user_id} 的每日调用限制为 {limit} 次"
-                    )
-                )
-            except ValueError:
-                event.set_result(MessageEventResult().message("限制次数必须为整数"))
+        _ok, message = await self._apply_config_edit(
+            mutate, f"✅ 已设置用户 {uid} 的每日调用限制为 {limit} 次"
+        )
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("setgroup")
     async def limit_setgroup(self, event: AstrMessageEvent, limit: int = None):
-        """设置当前群组的限制（仅管理员）"""
+        """设置当前群组的每日限制（仅管理员）"""
+        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+            event.set_result(MessageEventResult().message("此命令只能在群聊中使用"))
+            return
+        if limit is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit setgroup <次数>")
+            )
+            return
+        if limit < 0:
+            event.set_result(MessageEventResult().message("限制次数必须大于或等于0"))
+            return
+        group_id = str(event.get_group_id())
 
-        with self.config_loader.lock:
-            if event.get_message_type() != MessageType.GROUP_MESSAGE:
-                event.set_result(MessageEventResult().message("此命令只能在群聊中使用"))
-                return
+        def mutate(config):
+            limits = self._limits_text_map(config, "group_limits")
+            limits[group_id] = int(limit)
+            config.setdefault("limits", {})["group_limits"] = serialize_id_limit_lines(
+                limits
+            )
 
-            if limit is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit setgroup <次数>")
-                )
-                return
-
-            try:
-                limit = int(limit)
-                if limit < 0:
-                    event.set_result(
-                        MessageEventResult().message("限制次数必须大于或等于0")
-                    )
-                    return
-
-                group_id = event.get_group_id()
-                self.group_limits[group_id] = limit
-                self._save_group_limit(group_id, limit)
-
-                event.set_result(
-                    MessageEventResult().message(
-                        f"已设置当前群组的每日调用限制为 {limit} 次"
-                    )
-                )
-            except ValueError:
-                event.set_result(MessageEventResult().message("限制次数必须为整数"))
+        _ok, message = await self._apply_config_edit(
+            mutate, f"✅ 已设置当前群组的每日调用限制为 {limit} 次"
+        )
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("setmode")
     async def limit_setmode(self, event: AstrMessageEvent, mode: str = None):
         """设置当前群组的使用模式（仅管理员）"""
-
-        with self.config_loader.lock:
-            if event.get_message_type() != MessageType.GROUP_MESSAGE:
-                event.set_result(MessageEventResult().message("此命令只能在群聊中使用"))
-                return
-
-            if mode is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit setmode <shared|individual>")
-                )
-                return
-
-            if mode not in ["shared", "individual"]:
-                event.set_result(
-                    MessageEventResult().message(
-                        "模式必须是 'shared'（共享）或 'individual'（独立）"
-                    )
-                )
-                return
-
-            group_id = event.get_group_id()
-            self.group_modes[group_id] = mode
-            self._save_group_mode(group_id, mode)
-            mode_text = "共享" if mode == "shared" else "独立"
+        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+            event.set_result(MessageEventResult().message("此命令只能在群聊中使用"))
+            return
+        if mode not in ("shared", "individual"):
             event.set_result(
-                MessageEventResult().message(f"已设置当前群组的使用模式为 {mode_text} 模式")
+                MessageEventResult().message(
+                    "模式必须是 'shared'（共享）或 'individual'（独立）"
+                )
             )
+            return
+        group_id = str(event.get_group_id())
+
+        def mutate(config):
+            modes = self._limits_mode_map(config)
+            modes[group_id] = mode
+            config.setdefault("limits", {})["group_mode_settings"] = (
+                serialize_group_mode_lines(modes)
+            )
+
+        text = "共享" if mode == "shared" else "独立"
+        _ok, message = await self._apply_config_edit(
+            mutate, f"✅ 已设置当前群组的使用模式为 {text} 模式"
+        )
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("getmode")
     async def limit_getmode(self, event: AstrMessageEvent):
         """查看当前群组的使用模式（仅管理员）"""
-
         if event.get_message_type() != MessageType.GROUP_MESSAGE:
             event.set_result(MessageEventResult().message("此命令只能在群聊中使用"))
             return
-
-        group_id = event.get_group_id()
-        mode = self._get_group_mode(group_id)
-        mode_text = "共享" if mode == "shared" else "独立"
+        mode = self.rules.group_mode(str(event.get_group_id()))
+        text = "共享" if mode == "shared" else "独立"
         event.set_result(
-            MessageEventResult().message(f"当前群组的使用模式为 {mode_text} 模式")
+            MessageEventResult().message(f"当前群组的使用模式为 {text} 模式")
+        )
+
+    def _limits_text_map(self, config, key: str) -> dict[str, int]:
+        parsed, _ = parse_id_limit_lines(
+            config.setdefault("limits", {}).get(key, ""), key
+        )
+        return parsed
+
+    def _limits_mode_map(self, config) -> dict[str, str]:
+        parsed, _ = parse_group_mode_lines(
+            config.setdefault("limits", {}).get("group_mode_settings", "")
+        )
+        return parsed
+
+    def _limits_window_list(self, config) -> list[TimeWindow]:
+        windows, _ = parse_time_window_lines(
+            config.setdefault("limits", {}).get("time_period_limits", "")
+        )
+        return windows
+
+    # -- exempt / priority ------------------------------------------------
+
+    async def _edit_id_list(self, key: str, user_id: str, add: bool) -> str:
+        def mutate(config):
+            limits_cfg = config.setdefault("limits", {})
+            current = [
+                str(item).strip()
+                for item in limits_cfg.get(key, [])
+                if str(item).strip()
+            ]
+            if add and user_id not in current:
+                current.append(user_id)
+            elif not add and user_id in current:
+                current.remove(user_id)
+            limits_cfg[key] = current
+
+        action = "加入" if add else "移除"
+        noun = {
+            "exempt_users": "豁免列表",
+            "priority_users": "优先级列表",
+        }[key]
+        return await self._apply_config_edit(
+            mutate, f"✅ 已将用户 {user_id} {action}{noun}"
         )
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("exempt")
     async def limit_exempt(self, event: AstrMessageEvent, user_id: str = None):
-        """将用户添加到豁免列表（仅管理员）"""
-
-        with self.config_loader.lock:
-            if user_id is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit exempt <用户ID>")
-                )
-                return
-
-            if user_id not in self.config["limits"]["exempt_users"]:
-                self.config["limits"]["exempt_users"].append(user_id)
-                self.config.save_config()
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("security")
-    async def limit_security(self, event: AstrMessageEvent):
-        """防刷机制管理命令（仅管理员）"""
-        args = event.message_str.strip().split()
-
-        # 检查命令格式：/limit security [action] [user_id]
-        if len(args) < 3:
-            # 显示安全命令帮助信息
-            help_msg = "🛡️ 防刷机制管理命令\n"
-            help_msg += "═════════════\n\n"
-            help_msg += self._build_security_commands_help()
-            event.set_result(MessageEventResult().message(help_msg))
-            return
-
-        action = args[2]
-
-        if action == "status":
-            await self._handle_security_status(event)
-        elif action == "enable":
-            await self._handle_security_enable(event)
-        elif action == "disable":
-            await self._handle_security_disable(event)
-        elif action == "config":
-            await self._handle_security_config(event)
-        elif action == "blocklist":
-            await self._handle_security_blocklist(event)
-        elif action == "unblock" and len(args) > 3:
-            await self._handle_security_unblock(event, args[3])
-        elif action == "stats" and len(args) > 3:
-            await self._handle_security_stats(event, args[3])
-        else:
+        """将用户加入豁免列表（仅管理员）"""
+        if user_id is None:
             event.set_result(
-                MessageEventResult().message(
-                    "❌ 无效的安全命令，请使用 /limit security 查看帮助"
-                )
+                MessageEventResult().message("用法: /limit exempt <用户ID>")
             )
-
-    async def _handle_security_status(self, event: AstrMessageEvent):
-        """处理安全状态查询（代理方法）"""
-        await self.security_handler.handle_security_status(event)
-
-    async def _handle_security_enable(self, event: AstrMessageEvent):
-        """启用防刷机制（代理方法）"""
-        await self.security_handler.handle_security_enable(event)
-
-    async def _handle_security_disable(self, event: AstrMessageEvent):
-        """禁用防刷机制（代理方法）"""
-        await self.security_handler.handle_security_disable(event)
-
-    async def _handle_security_config(self, event: AstrMessageEvent):
-        """查看安全配置（代理方法）"""
-        await self.security_handler.handle_security_config(event)
-
-    async def _handle_security_blocklist(self, event: AstrMessageEvent):
-        """查看被限制用户列表（代理方法）"""
-        await self.security_handler.handle_security_blocklist(event)
-
-    async def _handle_security_unblock(self, event: AstrMessageEvent, user_id: str):
-        """解除用户限制（代理方法）"""
-        await self.security_handler.handle_security_unblock(event, user_id)
-
-    async def _handle_security_stats(self, event: AstrMessageEvent, user_id: str):
-        """查看用户异常行为统计（代理方法）"""
-        await self.security_handler.handle_security_stats(event, user_id)
+            return
+        _ok, message = await self._edit_id_list("exempt_users", str(user_id), True)
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("unexempt")
     async def limit_unexempt(self, event: AstrMessageEvent, user_id: str = None):
-        """将用户从豁免列表移除（仅管理员）"""
-
-        with self.config_loader.lock:
-            if user_id is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit unexempt <用户ID>")
-                )
-                return
-
-            if user_id in self.config["limits"]["exempt_users"]:
-                self.config["limits"]["exempt_users"].remove(user_id)
-                self.config.save_config()
-
-                event.set_result(
-                    MessageEventResult().message(f"已将用户 {user_id} 从豁免列表移除")
-                )
-            else:
-                event.set_result(
-                    MessageEventResult().message(f"用户 {user_id} 不在豁免列表中")
-                )
+        """将用户移出豁免列表（仅管理员）"""
+        if user_id is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit unexempt <用户ID>")
+            )
+            return
+        _ok, message = await self._edit_id_list("exempt_users", str(user_id), False)
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("priority")
     async def limit_priority(self, event: AstrMessageEvent, user_id: str = None):
-        """将用户添加到优先级列表（仅管理员）"""
-
-        with self.config_loader.lock:
-            if user_id is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit priority <用户ID>")
-                )
-                return
-
-            if user_id not in self.config["limits"].get("priority_users", []):
-                if "priority_users" not in self.config["limits"]:
-                    self.config["limits"]["priority_users"] = []
-                self.config["limits"]["priority_users"].append(user_id)
-                self.config.save_config()
-
-                event.set_result(
-                    MessageEventResult().message(f"已将用户 {user_id} 添加到优先级列表")
-                )
-            else:
-                event.set_result(
-                    MessageEventResult().message(f"用户 {user_id} 已在优先级列表中")
-                )
+        """将用户加入优先级列表（仅管理员）"""
+        if user_id is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit priority <用户ID>")
+            )
+            return
+        _ok, message = await self._edit_id_list("priority_users", str(user_id), True)
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("unpriority")
     async def limit_unpriority(self, event: AstrMessageEvent, user_id: str = None):
-        """将用户从优先级列表移除（仅管理员）"""
+        """将用户移出优先级列表（仅管理员）"""
+        if user_id is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit unpriority <用户ID>")
+            )
+            return
+        _ok, message = await self._edit_id_list("priority_users", str(user_id), False)
+        event.set_result(MessageEventResult().message(message))
 
-        with self.config_loader.lock:
-            if user_id is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit unpriority <用户ID>")
-                )
-                return
-
-            if user_id in self.config["limits"].get("priority_users", []):
-                self.config["limits"]["priority_users"].remove(user_id)
-                self.config.save_config()
-
-                event.set_result(
-                    MessageEventResult().message(f"已将用户 {user_id} 从优先级列表移除")
-                )
-            else:
-                event.set_result(
-                    MessageEventResult().message(f"用户 {user_id} 不在优先级列表中")
-                )
+    # -- listings ---------------------------------------------------------
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("list_exempt")
     async def limit_list_exempt(self, event: AstrMessageEvent):
-        """列出所有豁免用户（仅管理员）"""
-        if not self.config["limits"]["exempt_users"]:
+        """列出豁免用户（仅管理员）"""
+        users = self.rules.exempt_users
+        if not users:
             event.set_result(MessageEventResult().message("当前没有设置任何豁免用户"))
             return
-
-        exempt_users_str = "豁免用户列表：\n"
-        for user_id in self.config["limits"]["exempt_users"]:
-            exempt_users_str += f"- 用户 {user_id}\n"
-
-        event.set_result(MessageEventResult().message(exempt_users_str))
+        event.set_result(
+            MessageEventResult().message(
+                "豁免用户列表：\n" + "\n".join(f"- 用户 {u}" for u in users)
+            )
+        )
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("list_priority")
     async def limit_list_priority(self, event: AstrMessageEvent):
-        """列出所有优先级用户（仅管理员）"""
-        if not self.config["limits"].get("priority_users", []):
+        """列出优先级用户（仅管理员）"""
+        users = self.rules.priority_users
+        if not users:
             event.set_result(MessageEventResult().message("当前没有设置任何优先级用户"))
             return
-
-        priority_users_str = "优先级用户列表：\n"
-        for user_id in self.config["limits"]["priority_users"]:
-            priority_users_str += f"- 用户 {user_id}\n"
-
-        event.set_result(MessageEventResult().message(priority_users_str))
+        event.set_result(
+            MessageEventResult().message(
+                "优先级用户列表：\n" + "\n".join(f"- 用户 {u}" for u in users)
+            )
+        )
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("list_user")
     async def limit_list_user(self, event: AstrMessageEvent):
-        """列出所有用户特定限制（仅管理员）"""
-        if not self.user_limits:
+        """列出用户特定限制（仅管理员）"""
+        limits = self.rules.user_limits
+        if not limits:
             event.set_result(
                 MessageEventResult().message("当前没有设置任何用户特定限制")
             )
             return
-
-        user_limits_str = "用户特定限制列表：\n"
-        for user_id, limit in self.user_limits.items():
-            user_limits_str += f"- 用户 {user_id}: {limit} 次/天\n"
-
-        event.set_result(MessageEventResult().message(user_limits_str))
+        event.set_result(
+            MessageEventResult().message(
+                "用户特定限制列表：\n"
+                + "\n".join(
+                    f"- 用户 {uid}: {count} 次/天" for uid, count in limits.items()
+                )
+            )
+        )
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("list_group")
     async def limit_list_group(self, event: AstrMessageEvent):
-        """列出所有群组特定限制（仅管理员）"""
-        if not self.group_limits:
+        """列出群组特定限制（仅管理员）"""
+        limits = self.rules.group_limits
+        if not limits:
             event.set_result(
                 MessageEventResult().message("当前没有设置任何群组特定限制")
             )
             return
+        event.set_result(
+            MessageEventResult().message(
+                "群组特定限制列表：\n"
+                + "\n".join(
+                    f"- 群组 {gid}: {count} 次/天" for gid, count in limits.items()
+                )
+            )
+        )
 
-        group_limits_str = "群组特定限制列表：\n"
-        for group_id, limit in self.group_limits.items():
-            group_limits_str += f"- 群组 {group_id}: {limit} 次/天\n"
-
-        event.set_result(MessageEventResult().message(group_limits_str))
+    # -- skip patterns ----------------------------------------------------
 
     @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("stats")
-    async def limit_stats(self, event: AstrMessageEvent):
-        """显示插件使用统计信息（仅管理员）"""
-        if not self.redis:
-            event.set_result(
-                MessageEventResult().message("Redis未连接，无法获取统计信息")
+    @limit_command_group.command("skip_patterns")
+    async def limit_skip_patterns(self, event: AstrMessageEvent):
+        """管理忽略模式配置（仅管理员）"""
+        args = event.message_str.strip().split()
+        action = args[2] if len(args) > 2 else ""
+        default_patterns = ["#", "*"]
+
+        if action in ("", "list"):
+            patterns = (
+                ", ".join(f'"{p}"' for p in self.rules.skip_patterns)
+                if self.rules.skip_patterns
+                else "无"
             )
-            return
-
-        try:
-            # 使用 stats_analyzer 获取今日统计摘要
-            stats_data = self.stats_analyzer.get_today_stats_summary()
-            if not stats_data:
-                event.set_result(MessageEventResult().message(
-                    "获取统计信息失败，请检查Redis连接和日志"
-                ))
-                return
-
-            stats_msg = (
-                f"📊 今日统计信息：\n"
-                f"• 活跃用户数: {stats_data.get('active_users', 0)}\n"
-                f"• 总调用次数: {stats_data.get('total_calls', 0)}\n"
-                f"• 用户特定限制数: {stats_data.get('user_limits_count', 0)}\n"
-                f"• 群组特定限制数: {stats_data.get('group_limits_count', 0)}\n"
-                f"• 豁免用户数: {stats_data.get('exempt_users_count', 0)}"
-            )
-
-            event.set_result(MessageEventResult().message(stats_msg))
-        except Exception as e:
-            self._log_error("获取统计信息失败: {}", str(e))
-            event.set_result(MessageEventResult().message("获取统计信息失败"))
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("history")
-    async def limit_history(
-        self, event: AstrMessageEvent, user_id: str = None, days: int = 7
-    ):
-        """查询使用历史记录（仅管理员）"""
-        if not self._validate_redis_connection():
-            event.set_result(
-                MessageEventResult().message("Redis未连接，无法获取历史记录")
-            )
-            return
-
-        try:
-            if days < 1 or days > 30:
-                event.set_result(MessageEventResult().message("查询天数应在1-30之间"))
-                return
-
-            # 获取最近days天的使用记录
-            date_list = []
-            for i in range(days):
-                date = datetime.datetime.now() - datetime.timedelta(days=i)
-                date_list.append(date.strftime("%Y-%m-%d"))
-
-            if user_id:
-                # 查询特定用户的历史记录
-                user_records = {}
-                for date_str in date_list:
-                    # 查询个人聊天记录
-                    private_key = self._get_usage_record_key(user_id, None, date_str)
-                    private_records = self._safe_execute(
-                        lambda: self.redis.lrange(private_key, 0, -1),
-                        context=f"查询用户{user_id}在{date_str}的个人记录",
-                        default_return=[],
-                    )
-
-                    # 查询群组记录
-                    group_pattern = f"astrbot:usage_record:{date_str}:*:{user_id}"
-                    group_keys = self._safe_execute(
-                        lambda: self.redis.keys(group_pattern),
-                        context=f"查询用户{user_id}在{date_str}的群组记录键",
-                        default_return=[],
-                    )
-
-                    daily_total = len(private_records)
-
-                    for key in group_keys:
-                        group_records = self._safe_execute(
-                            lambda k: self.redis.lrange(k, 0, -1),
-                            key,
-                            context=f"查询用户{user_id}在群组键{key}的记录",
-                            default_return=[],
-                        )
-                        daily_total += len(group_records)
-
-                    if daily_total > 0:
-                        user_records[date_str] = daily_total
-
-                if not user_records:
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"用户 {user_id} 在最近{days}天内没有使用记录"
-                        )
-                    )
-                    return
-
-                history_msg = f"📊 用户 {user_id} 最近{days}天使用历史：\n"
-                for date_str, count in sorted(user_records.items(), reverse=True):
-                    history_msg += f"• {date_str}: {count}次\n"
-
-                event.set_result(MessageEventResult().message(history_msg))
-            else:
-                # 查询全局历史记录
-                global_stats = {}
-                for date_str in date_list:
-                    stats_key = self._get_usage_stats_key(date_str)
-                    global_key = f"{stats_key}:global"
-
-                    total_requests = self._safe_execute(
-                        lambda: self.redis.hget(global_key, "total_requests"),
-                        context=f"查询{date_str}全局统计",
-                        default_return=None,
-                    )
-                    if total_requests:
-                        global_stats[date_str] = int(total_requests)
-
-                if not global_stats:
-                    event.set_result(
-                        MessageEventResult().message(f"最近{days}天内没有使用记录")
-                    )
-                    return
-
-                history_msg = f"📊 最近{days}天全局使用统计：\n"
-                for date_str, count in sorted(global_stats.items(), reverse=True):
-                    history_msg += f"• {date_str}: {count}次\n"
-
-                event.set_result(MessageEventResult().message(history_msg))
-
-        except Exception as e:
-            self._handle_error(e, "历史记录查询", "查询历史记录时发生错误，请稍后重试")
-            event.set_result(
-                MessageEventResult().message("查询历史记录失败，请稍后重试")
-            )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("trends")
-    async def limit_trends(self, event: AstrMessageEvent, period: str = "day"):
-        """使用趋势分析（仅管理员）
-
-        Args:
-            period: 分析周期，支持 day/week/month
-        """
-        if not self._validate_redis_connection():
-            event.set_result(
-                MessageEventResult().message("Redis未连接，无法获取趋势数据")
-            )
-            return
-
-        try:
-            # 验证周期参数
-            valid_periods = ["day", "week", "month"]
-            if period not in valid_periods:
-                event.set_result(
-                    MessageEventResult().message(
-                        f"无效的分析周期，支持：{', '.join(valid_periods)}"
-                    )
-                )
-                return
-
-            # 映射周期参数到内部类型
-            period_mapping = {"day": "daily", "week": "weekly", "month": "monthly"}
-            period_type = period_mapping.get(period, "daily")
-
-            # 获取趋势数据
-            trend_data = self.stats_analyzer.get_trend_data(period_type)
-
-            if not trend_data:
-                event.set_result(
-                    MessageEventResult().message(f"暂无{period}周期的趋势数据")
-                )
-                return
-
-            # 分析趋势数据
-            trend_report = self.stats_analyzer.analyze_trends(trend_data)
-
-            # 构建趋势分析消息
-            trend_msg = f"📈 {period.capitalize()}使用趋势分析：\n\n"
-            trend_msg += trend_report
-
-            event.set_result(MessageEventResult().message(trend_msg))
-
-        except Exception as e:
-            self._handle_error(e, "趋势分析", "获取趋势数据时发生错误，请稍后重试")
-            event.set_result(
-                MessageEventResult().message("获取趋势数据失败，请稍后重试")
-            )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("trends_api")
-    async def limit_trends_api(self, event: AstrMessageEvent, period: str = "week"):
-        """获取趋势分析API数据（仅管理员）
-
-        Args:
-            period: 分析周期，支持 day/week/month
-        """
-        if not self._validate_redis_connection():
-            event.set_result(
-                MessageEventResult().message("Redis未连接，无法获取趋势数据")
-            )
-            return
-
-        try:
-            # 验证周期参数
-            valid_periods = ["day", "week", "month"]
-            if period not in valid_periods:
-                event.set_result(
-                    MessageEventResult().message(
-                        f"无效的分析周期，支持：{', '.join(valid_periods)}"
-                    )
-                )
-                return
-
-            # 映射周期参数到内部类型
-            period_mapping = {"day": "daily", "week": "weekly", "month": "monthly"}
-            period_type = period_mapping.get(period, "weekly")
-
-            # 获取趋势数据
-            trend_data = self.stats_analyzer.get_trend_data(period_type)
-
-            if not trend_data:
-                event.set_result(
-                    MessageEventResult().message(f"暂无{period}周期的趋势数据")
-                )
-                return
-
-            # 格式化API响应数据
-            api_response = {
-                "success": True,
-                "period": period,
-                "data": trend_data,
-                "summary": {
-                    "total_periods": len(trend_data),
-                    "total_requests": sum(
-                        [data.get("total_requests", 0) for data in trend_data.values()]
-                    ),
-                    "max_active_users": max(
-                        [data.get("active_users", 0) for data in trend_data.values()]
-                    )
-                    if trend_data
-                    else 0,
-                    "max_active_groups": max(
-                        [data.get("active_groups", 0) for data in trend_data.values()]
-                    )
-                    if trend_data
-                    else 0,
-                },
-            }
-
-            # 返回JSON格式的API数据
             event.set_result(
                 MessageEventResult().message(
-                    f"📊 {period.capitalize()}趋势分析API数据：\n```json\n{json.dumps(api_response, indent=2, ensure_ascii=False)}\n```"
+                    f"当前忽略模式：{patterns}\n"
+                    "用法：/limit skip_patterns list|add <模式>|remove <模式>|reset"
                 )
             )
-
-        except Exception as e:
-            self._handle_error(e, "趋势分析API", "获取趋势数据时发生错误，请稍后重试")
-            event.set_result(
-                MessageEventResult().message("获取趋势数据失败，请稍后重试")
-            )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("analytics")
-    async def limit_analytics(self, event: AstrMessageEvent, date_str: str = None):
-        """多维度统计分析（仅管理员）"""
-        if not self._validate_redis_connection():
-            event.set_result(
-                MessageEventResult().message("Redis未连接，无法获取分析数据")
-            )
             return
 
-        try:
-            if date_str is None:
-                date_str = self._get_reset_period_date()
+        if action == "add" and len(args) > 3:
+            pattern = args[3]
 
-            stats_key = self._get_usage_stats_key(date_str)
-
-            # 获取全局统计
-            global_key = f"{stats_key}:global"
-            total_requests = self._safe_execute(
-                lambda: self.redis.hget(global_key, "total_requests"),
-                context=f"获取{date_str}全局统计",
-                default_return=None,
-            )
-
-            # 获取用户统计
-            user_pattern = f"{stats_key}:user:*"
-            user_keys = self._safe_execute(
-                lambda: self.redis.keys(user_pattern),
-                context=f"获取{date_str}用户统计键",
-                default_return=[],
-            )
-
-            # 获取群组统计
-            group_pattern = f"{stats_key}:group:*"
-            group_keys = self._safe_execute(
-                lambda: self.redis.keys(group_pattern),
-                context=f"获取{date_str}群组统计键",
-                default_return=[],
-            )
-
-            analytics_msg = f"📈 {date_str} 多维度统计分析：\n\n"
-
-            # 全局统计
-            if total_requests:
-                analytics_msg += "🌍 全局统计：\n"
-                analytics_msg += f"• 总调用次数: {int(total_requests)}次\n"
-
-            # 用户统计
-            if user_keys:
-                analytics_msg += "\n👤 用户统计：\n"
-                analytics_msg += f"• 活跃用户数: {len(user_keys)}人\n"
-
-                # 计算用户平均使用次数
-                user_total = 0
-                for key in user_keys:
-                    usage = self._safe_execute(
-                        lambda k: self.redis.hget(k, "total_usage"),
-                        key,
-                        context=f"获取用户键{key}的使用统计",
-                        default_return=None,
-                    )
-                    if usage:
-                        user_total += int(usage)
-
-                if len(user_keys) > 0:
-                    avg_usage = user_total / len(user_keys)
-                    analytics_msg += f"• 用户平均使用次数: {avg_usage:.1f}次\n"
-
-            # 群组统计
-            if group_keys:
-                analytics_msg += "\n👥 群组统计：\n"
-                analytics_msg += f"• 活跃群组数: {len(group_keys)}个\n"
-
-                # 计算群组平均使用次数
-                group_total = 0
-                for key in group_keys:
-                    usage = self._safe_execute(
-                        lambda k: self.redis.hget(k, "total_usage"),
-                        key,
-                        context=f"获取群组键{key}的使用统计",
-                        default_return=None,
-                    )
-                    if usage:
-                        group_total += int(usage)
-
-                if len(group_keys) > 0:
-                    avg_group_usage = group_total / len(group_keys)
-                    analytics_msg += f"• 群组平均使用次数: {avg_group_usage:.1f}次\n"
-
-            # 使用分布分析
-            if user_keys:
-                analytics_msg += "\n📊 使用分布：\n"
-
-                # 统计不同使用频次的用户数量
-                usage_levels = {"低(1-5次)": 0, "中(6-20次)": 0, "高(21+次)": 0}
-
-                for key in user_keys:
-                    usage = self._safe_execute(
-                        lambda k: self.redis.hget(k, "total_usage"),
-                        key,
-                        context=f"获取用户键{key}的使用分布",
-                        default_return=None,
-                    )
-                    if usage:
-                        usage_count = int(usage)
-                        if usage_count <= 5:
-                            usage_levels["低(1-5次)"] += 1
-                        elif usage_count <= 20:
-                            usage_levels["中(6-20次)"] += 1
-                        else:
-                            usage_levels["高(21+次)"] += 1
-
-                for level, count in usage_levels.items():
-                    if count > 0:
-                        percentage = (count / len(user_keys)) * 100
-                        analytics_msg += f"• {level}: {count}人 ({percentage:.1f}%)\n"
-
-            event.set_result(MessageEventResult().message(analytics_msg))
-
-        except Exception as e:
-            self._handle_error(e, "统计分析", "获取分析数据时发生错误，请稍后重试")
-            event.set_result(
-                MessageEventResult().message("获取分析数据失败，请稍后重试")
-            )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("status")
-    async def limit_status_admin(self, event: AstrMessageEvent):
-        """检查插件状态和健康状态（仅管理员）"""
-        try:
-            # 检查Redis连接状态
-            redis_status = "✅ 正常" if self.redis else "❌ 未连接"
-
-            # 检查Redis连接是否可用
-            redis_available = False
-            if self.redis:
-                try:
-                    self.redis.ping()
-                    redis_available = True
-                except:
-                    redis_available = False
-
-            redis_available_status = "✅ 可用" if redis_available else "❌ 不可用"
-
-            # 获取配置信息
-            default_limit = self.config["limits"]["default_daily_limit"]
-            exempt_users_count = len(self.config["limits"]["exempt_users"])
-            group_limits_count = len(self.group_limits)
-            user_limits_count = len(self.user_limits)
-
-            # 获取今日统计
-            today_stats = "无法获取"
-            if self.redis and redis_available:
-                try:
-                    today_key = self._get_today_key()
-                    pattern = f"{today_key}:*"
-                    keys = self.redis.keys(pattern)
-
-                    total_calls = 0
-                    active_users = 0
-
-                    for key in keys:
-                        usage = self.redis.get(key)
-                        if usage:
-                            total_calls += int(usage)
-                            active_users += 1
-
-                    today_stats = f"活跃用户: {active_users}, 总调用: {total_calls}"
-                except:
-                    today_stats = "获取失败"
-
-            # 构建状态报告
-            status_msg = (
-                "🔍 插件状态监控报告\n\n"
-                f"📊 Redis连接状态: {redis_status}\n"
-                f"🔌 Redis可用性: {redis_available_status}\n\n"
-                f"⚙️ 配置信息:\n"
-                f"• 默认限制: {default_limit} 次/天\n"
-                f"• 豁免用户数: {exempt_users_count} 个\n"
-                f"• 群组限制数: {group_limits_count} 个\n"
-                f"• 用户限制数: {user_limits_count} 个\n\n"
-                f"📈 今日统计: {today_stats}\n\n"
-                f"💡 健康状态: {'✅ 健康' if self.redis and redis_available else '⚠️ 需要检查'}"
-            )
-
-            await event.send(MessageChain().message(status_msg))
-
-        except Exception as e:
-            self._log_error("检查插件状态失败: {}", str(e))
-            await event.send(MessageChain().message("❌ 检查插件状态失败"))
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("domain")
-    async def limit_domain(self, event: AstrMessageEvent):
-        """查看配置的域名和访问地址（仅管理员）"""
-        try:
-            # 获取域名配置
-            web_config = self.config.get("web_server", {})
-            domain = web_config.get("domain", "")
-            host = web_config.get("host", "127.0.0.1")
-            port = web_config.get("port", 10245)
-
-            domain_msg = "🌐 域名配置信息\n"
-            domain_msg += "═════════════\n"
-
-            if domain:
-                domain_msg += f"✅ 已配置自定义域名: {domain}\n"
-                # 获取Web服务器的访问地址
-                if self.web_server:
-                    access_url = self.web_server.get_access_url()
-                    domain_msg += f"🔗 访问地址: {access_url}\n"
-                else:
-                    domain_msg += f"🔗 访问地址: https://{domain}\n"
-            else:
-                domain_msg += "❌ 未配置自定义域名\n"
-                domain_msg += f"🔗 当前访问地址: http://{host}:{port}\n"
-
-            domain_msg += "\n💡 配置说明:\n"
-            domain_msg += (
-                "• 在配置文件的 web_server 部分添加 domain 字段来设置自定义域名\n"
-            )
-            domain_msg += '• 例如: "domain": "example.com"\n'
-            domain_msg += "• 配置域名后，Web管理界面将使用该域名生成访问链接\n"
-
-            await event.send(MessageChain().message(domain_msg))
-
-        except Exception as e:
-            self._log_error("获取域名配置失败: {}", str(e))
-            await event.send(
-                MessageChain().message("❌ 获取域名配置失败，请检查配置文件")
-            )
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("top")
-    async def limit_top(self, event: AstrMessageEvent, count: int = 10):
-        """显示使用次数排行榜"""
-        if not self.redis:
-            await event.send(MessageChain().message("❌ Redis未连接，无法获取排行榜"))
-            return
-
-        # 验证参数
-        if count < 1 or count > 20:
-            await event.send(MessageChain().message("❌ 排行榜数量应在1-20之间"))
-            return
-
-        try:
-            # 获取今日的键模式 - 同时获取个人和群组键
-            pattern = f"{self._get_today_key()}:*"
-
-            keys = self.redis.keys(pattern)
-
-            if not keys:
-                await event.send(MessageChain().message("📊 今日暂无使用记录"))
-                return
-
-            # 获取所有键对应的使用次数，区分个人和群组
-            user_usage_data = []
-            group_usage_data = []
-
-            for key in keys:
-                usage = self.redis.get(key)
-                if usage:
-                    # 从键名中提取信息
-                    parts = key.split(":")
-                    if len(parts) >= 5:
-                        # 判断是个人键还是群组键
-                        if parts[-2] == "group":
-                            # 群组键格式: astrbot:daily_limit:2025-01-23:group:群组ID
-                            group_id = parts[-1]
-                            group_usage_data.append(
-                                {
-                                    "group_id": group_id,
-                                    "usage": int(usage),
-                                    "type": "group",
-                                }
-                            )
-                        else:
-                            # 个人键格式: astrbot:daily_limit:2025-01-23:群组ID:用户ID
-                            group_id = parts[-2]
-                            user_id = parts[-1]
-                            user_usage_data.append(
-                                {
-                                    "user_id": user_id,
-                                    "group_id": group_id,
-                                    "usage": int(usage),
-                                    "type": "user",
-                                }
-                            )
-
-            # 合并数据并按使用次数排序
-            all_usage_data = user_usage_data + group_usage_data
-            all_usage_data.sort(key=lambda x: x["usage"], reverse=True)
-
-            # 取前count名
-            top_entries = all_usage_data[:count]
-
-            if not top_entries:
-                await event.send(MessageChain().message("📊 今日暂无使用记录"))
-                return
-
-            # 构建排行榜消息
-            leaderboard_msg = f"🏆 今日使用次数排行榜（前{len(top_entries)}名）\n\n"
-
-            for i, entry_data in enumerate(top_entries, 1):
-                if entry_data["type"] == "group":
-                    # 群组条目
-                    group_id = entry_data["group_id"]
-                    usage = entry_data["usage"]
-
-                    # 获取群组限制
-                    limit = self._get_user_limit(
-                        "dummy_user", group_id
-                    )  # 使用虚拟用户ID获取群组限制
-
-                    if limit == float("inf"):
-                        limit_text = "无限制"
-                    else:
-                        limit_text = f"{limit}次"
-
-                    leaderboard_msg += (
-                        f"{i}. 群组 {group_id} - {usage}次 (限制: {limit_text})\n"
-                    )
-                else:
-                    # 个人条目
-                    user_id = entry_data["user_id"]
-                    usage = entry_data["usage"]
-                    group_id = entry_data["group_id"]
-
-                    # 获取用户限制
-                    limit = self._get_user_limit(user_id, group_id)
-
-                    if limit == float("inf"):
-                        limit_text = "无限制"
-                    else:
-                        limit_text = f"{limit}次"
-
-                    leaderboard_msg += (
-                        f"{i}. 用户 {user_id} - {usage}次 (限制: {limit_text})\n"
-                    )
-
-            await event.send(MessageChain().message(leaderboard_msg))
-
-        except Exception as e:
-            self._log_error("获取排行榜失败: {}", str(e))
-            await event.send(MessageChain().message("❌ 获取排行榜失败，请稍后重试"))
-
-    @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("reset")
-    async def limit_reset(
-        self, event: AstrMessageEvent, user_id: str = "", group_id: str = ""
-    ):
-        """重置使用次数（仅管理员）"""
-        if not self.redis:
-            event.set_result(
-                MessageEventResult().message("Redis未连接，无法重置使用次数")
-            )
-            return
-
-        try:
-            if user_id in (None, ""):
-                # 显示重置帮助信息
-                help_msg = (
-                    "🔄 重置使用次数命令用法：\n"
-                    "• /limit reset all - 重置所有使用记录（包括个人和群组）\n"
-                    "• /limit reset <用户ID> - 重置特定用户的使用次数\n"
-                    "• /limit reset group <群组ID> - 重置特定群组的使用次数\n"
-                    "示例：\n"
-                    "• /limit reset all - 重置所有使用记录\n"
-                    "• /limit reset 123456 - 重置用户123456的使用次数\n"
-                    "• /limit reset group 789012 - 重置群组789012的使用次数"
+            def mutate(config):
+                limits_cfg = config.setdefault("limits", {})
+                seed = (
+                    limits_cfg["skip_patterns"]
+                    if "skip_patterns" in limits_cfg
+                    and limits_cfg["skip_patterns"] is not None
+                    else list(self.rules.skip_patterns)
                 )
-                event.set_result(MessageEventResult().message(help_msg))
-                return
+                current = [str(item) for item in seed]
+                if pattern not in current:
+                    current.append(pattern)
+                limits_cfg["skip_patterns"] = current
 
-            # 将user_id转换为字符串，防止整数类型导致lower()方法失败
-            user_id_str = str(user_id)
+            _ok, message = await self._apply_config_edit(
+                mutate, f"✅ 已添加忽略模式：'{pattern}'"
+            )
+            event.set_result(MessageEventResult().message(message))
+            return
 
-            if group_id not in (None, "") and user_id_str.lower() != "group":
-                event.set_result(MessageEventResult().message(
-                    "用法: /limit reset all、/limit reset <用户ID> 或 /limit reset group <群组ID>"
-                ))
-                return
+        if action == "remove" and len(args) > 3:
+            pattern = args[3]
 
-            if user_id_str.lower() == "all":
-                # 重置所有使用记录
-                today_key = self._get_today_key()
-                pattern = f"{today_key}:*"
+            def mutate(config):
+                limits_cfg = config.setdefault("limits", {})
+                seed = (
+                    limits_cfg["skip_patterns"]
+                    if "skip_patterns" in limits_cfg
+                    and limits_cfg["skip_patterns"] is not None
+                    else list(self.rules.skip_patterns)
+                )
+                current = [str(item) for item in seed]
+                if pattern in current:
+                    current.remove(pattern)
+                limits_cfg["skip_patterns"] = current
 
-                keys = self.redis.keys(pattern)
+            _ok, message = await self._apply_config_edit(
+                mutate, f"✅ 已移除忽略模式：'{pattern}'"
+            )
+            event.set_result(MessageEventResult().message(message))
+            return
 
-                if not keys:
-                    event.set_result(
-                        MessageEventResult().message("✅ 当前没有使用记录需要重置")
-                    )
-                    return
+        if action == "reset":
 
-                deleted_count = 0
-                for key in keys:
-                    self.redis.delete(key)
-                    deleted_count += 1
+            def mutate(config):
+                config.setdefault("limits", {})["skip_patterns"] = list(
+                    default_patterns
+                )
 
+            _ok, message = await self._apply_config_edit(
+                mutate,
+                "✅ 已重置忽略模式为默认值：'#', '*'",
+            )
+            event.set_result(MessageEventResult().message(message))
+            return
+
+        event.set_result(
+            MessageEventResult().message(
+                "无效的命令格式，请使用 /limit skip_patterns 查看帮助"
+            )
+        )
+
+    # -- reset time ---------------------------------------------------------
+
+    @limit_command_group.group("resettime")
+    def limit_resettime_group(self):
+        """每日重置时间管理"""
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_resettime_group.command("get")
+    async def limit_resettime_get(self, event: AstrMessageEvent):
+        """查看当前重置时间（仅管理员）"""
+        now = datetime.datetime.now()
+        clock = self.rules.clock
+        seconds = clock.seconds_until_reset(now)
+        hours, minutes = seconds // 3600, (seconds % 3600) // 60
+        event.set_result(
+            MessageEventResult().message(
+                f"🕐 当前重置时间：{clock.reset_time_text}\n"
+                f"• 下次重置：{clock.next_reset(now).strftime('%Y-%m-%d %H:%M')}\n"
+                f"• 距离下次重置：{hours}小时{minutes}分钟\n"
+                "注意：修改重置时刻会使当期额度桶在下个周期生效切换，"
+                "不会因保存配置立即恢复额度。"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_resettime_group.command("set")
+    async def limit_resettime_set(self, event: AstrMessageEvent, value: str = None):
+        """设置每日重置时间 HH:MM（仅管理员）"""
+        if value is None:
+            event.set_result(
+                MessageEventResult().message(
+                    "用法: /limit resettime set HH:MM（24小时制，如 06:00）"
+                )
+            )
+            return
+        if parse_reset_time(value) is None or value != parse_reset_time(value).strftime(
+            "%H:%M"
+        ):
+            event.set_result(
+                MessageEventResult().message(
+                    f"❌ 时间格式错误：{value}\n请使用 HH:MM 格式（24小时制）"
+                )
+            )
+            return
+
+        def mutate(config):
+            config.setdefault("limits", {})["daily_reset_time"] = value
+
+        _ok, message = await self._apply_config_edit(
+            mutate,
+            f"✅ 已设置每日重置时间为 {value}；建议从下一周期生效，当期桶保持不变。",
+        )
+        event.set_result(MessageEventResult().message(message))
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_resettime_group.command("reset")
+    async def limit_resettime_reset(self, event: AstrMessageEvent):
+        """恢复默认重置时间 00:00（仅管理员）"""
+
+        def mutate(config):
+            config.setdefault("limits", {})["daily_reset_time"] = "00:00"
+
+        _ok, message = await self._apply_config_edit(
+            mutate, "✅ 已重置每日重置时间为默认值 00:00"
+        )
+        event.set_result(MessageEventResult().message(message))
+
+    # -- custom messages ----------------------------------------------------
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("messages")
+    async def limit_messages(self, event: AstrMessageEvent):
+        """管理自定义提醒消息（仅管理员）"""
+        args = event.message_str.strip().split(None, 4)
+        if len(args) < 3 or args[2] in ("", "list"):
+            keys = "\n".join(f"• {name}" for name in self._message_template_keys())
+            event.set_result(
+                MessageEventResult().message(
+                    "📝 自定义消息管理\n用法：\n"
+                    "/limit messages list - 列出全部模板及当前值\n"
+                    "/limit messages set <键> <内容...> - 设置（内容可含空格）\n"
+                    "/limit messages reset <键> - 恢复默认\n"
+                    "/limit messages reset_all - 全部恢复默认\n\n"
+                    f"可用键：\n{keys}"
+                )
+            )
+            return
+
+        action = args[2]
+        valid_keys = self._message_template_keys()
+
+        if action == "set" and len(args) > 4:
+            key = args[3]
+            content = args[4]
+            if key not in valid_keys:
                 event.set_result(
                     MessageEventResult().message(
-                        f"✅ 已重置所有使用记录，共清理 {deleted_count} 条记录"
+                        f"未知模板键：{key}（/limit messages list 查看）"
                     )
                 )
+                return
 
-            elif user_id_str.lower() == "group":
-                # 重置特定群组
-                if group_id in (None, ""):
-                    event.set_result(MessageEventResult().message(
-                        "用法: /limit reset group <群组ID>"
-                    ))
-                    return
-                group_id = str(group_id)
+            def mutate(config):
+                messages = config.setdefault("limits", {}).setdefault(
+                    "custom_messages", {}
+                )
+                messages[key] = content
 
-                # 验证群组ID格式
-                if not group_id.isdigit():
-                    event.set_result(
-                        MessageEventResult().message("❌ 群组ID格式错误，请输入数字ID")
-                    )
-                    return
+            _ok, message = await self._apply_config_edit(
+                mutate, f"✅ 已设置消息模板 {key}"
+            )
+            event.set_result(MessageEventResult().message(message))
+            return
 
-                # 查找并删除该群组的所有使用记录
-                today_key = self._get_today_key()
-
-                # 删除群组共享记录
-                group_key = self._get_group_key(group_id)
-                group_deleted = 0
-                if self.redis.exists(group_key):
-                    self.redis.delete(group_key)
-                    group_deleted += 1
-
-                # 删除该群组下所有用户的个人记录
-                pattern = f"{today_key}:{group_id}:*"
-                user_keys = self.redis.keys(pattern)
-                user_deleted = 0
-                for key in user_keys:
-                    self.redis.delete(key)
-                    user_deleted += 1
-
-                total_deleted = group_deleted + user_deleted
-
-                if total_deleted == 0:
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"❌ 未找到群组 {group_id} 的使用记录"
-                        )
-                    )
-                else:
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"✅ 已重置群组 {group_id} 的使用次数，共清理 {total_deleted} 条记录（群组: {group_deleted}, 用户: {user_deleted}）"
-                        )
-                    )
-
-            else:
-                # 重置特定用户
-                # 验证用户ID格式
-                if not user_id_str.isdigit():
-                    event.set_result(
-                        MessageEventResult().message("❌ 用户ID格式错误，请输入数字ID")
-                    )
-                    return
-
-                # 查找并删除该用户的所有使用记录
-                today_key = self._get_today_key()
-                pattern = f"{today_key}:*:{user_id_str}"
-
-                # The shared-group namespace also ends in a numeric ID; a user
-                # reset must not delete an unrelated group with the same ID.
-                group_key = self._get_group_key(user_id_str)
-                keys = [key for key in self.redis.keys(pattern) if key != group_key]
-
-                if not keys:
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"❌ 未找到用户 {user_id_str} 的使用记录"
-                        )
-                    )
-                    return
-
-                deleted_count = 0
-                for key in keys:
-                    self.redis.delete(key)
-                    deleted_count += 1
-
+        if action == "reset" and len(args) > 3:
+            key = args[3]
+            if key not in valid_keys:
                 event.set_result(
                     MessageEventResult().message(
-                        f"✅ 已重置用户 {user_id_str} 的使用次数，共清理 {deleted_count} 条记录"
+                        f"未知模板键：{key}（/limit messages list 查看）"
                     )
                 )
+                return
 
-        except Exception as e:
-            self._log_error("重置使用次数失败: {}", str(e))
-            event.set_result(
-                MessageEventResult().message("重置使用次数失败，请检查Redis连接")
+            def mutate(config):
+                messages = config.setdefault("limits", {}).get("custom_messages", {})
+                if isinstance(messages, dict) and key in messages:
+                    del messages[key]
+
+            _ok, message = await self._apply_config_edit(
+                mutate, f"✅ 已恢复消息模板 {key} 为默认值"
             )
+            event.set_result(MessageEventResult().message(message))
+            return
 
-    async def terminate(self):
-        """
-        插件终止时的清理工作
+        if action == "reset_all":
 
-        停止Web服务器并清理所有相关资源，确保状态正确清理。
-        """
-        # 停止Web服务器
-        if self.web_server:
-            try:
-                self._log_info("正在停止Web服务器...")
-                success = self.web_server.stop()
+            def mutate(config):
+                config.setdefault("limits", {})["custom_messages"] = {}
 
-                if success:
-                    self._log_info("Web服务器已停止")
-                else:
-                    self._log_warning("Web服务器停止失败")
+            _ok, message = await self._apply_config_edit(
+                mutate, "✅ 已将全部消息模板恢复为默认值"
+            )
+            event.set_result(MessageEventResult().message(message))
+            return
 
-            except Exception as e:
-                self._log_error("停止Web服务器失败: {}", str(e))
+        event.set_result(
+            MessageEventResult().message(
+                "无效的命令格式，请使用 /limit messages 查看帮助"
+            )
+        )
 
-        # 清理Web服务器线程
-        if self.web_server_thread and self.web_server_thread.is_alive():
-            try:
-                self.web_server_thread.join(timeout=3)
-                if self.web_server_thread.is_alive():
-                    self._log_warning("Web服务器线程未在3秒内结束")
-            except Exception as e:
-                self._log_error("等待Web服务器线程结束时出错: {}", str(e))
+    def _message_template_keys(self) -> tuple[str, ...]:
+        return (
+            "zero_usage_message",
+            "zero_usage_group_shared_message",
+            "zero_usage_group_individual_message",
+            "limit_status_private_message",
+            "limit_status_group_shared_message",
+            "limit_status_group_individual_message",
+            "limit_status_exempt_message",
+            "limit_status_time_period_message",
+        )
 
-        # 清理Web服务器实例和线程引用
-        self.web_server = None
-        self.web_server_thread = None
+    # -- time periods ---------------------------------------------------------
 
-        # 停止版本检查任务
-        if self.version_check_task and not self.version_check_task.done():
-            self.version_check_task.cancel()
-            try:
-                await self.version_check_task
-            except asyncio.CancelledError:
-                pass
-            self._log_info("版本检查任务已停止")
-
-        self._log_info("日调用限制插件已终止")
-
-    def _terminate_web_server(self):
-        """
-        专门用于停止Web服务器的方法（代理方法）
-
-        返回：
-            bool: 停止成功返回True，失败返回False
-        """
-        return self.web_manager.terminate_web_server()
+    @limit_command_group.group("timeperiod")
+    def limit_timeperiod_group(self):
+        """时间段限制管理"""
 
     @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("timeperiod list")
+    @limit_timeperiod_group.command("list")
     async def limit_timeperiod_list(self, event: AstrMessageEvent):
-        """列出所有时间段限制配置（仅管理员）"""
-        if not self.time_period_limits:
+        """列出所有时间段限制（仅管理员）"""
+        windows = self.rules.time_windows
+        if not windows:
             event.set_result(MessageEventResult().message("当前没有设置任何时间段限制"))
             return
-
-        timeperiod_msg = "⏰ 时间段限制配置列表：\n"
-        for i, period in enumerate(self.time_period_limits, 1):
-            status = "✅ 启用" if period["enabled"] else "❌ 禁用"
-            timeperiod_msg += f"{i}. {period['start_time']} - {period['end_time']}: {period['limit']} 次 ({status})\n"
-
-        event.set_result(MessageEventResult().message(timeperiod_msg))
+        lines = []
+        for index, window in enumerate(windows, 1):
+            status = "✅ 启用" if window.enabled else "❌ 禁用"
+            lines.append(
+                f"{index}. {window.start_time} - {window.end_time}: "
+                f"{window.limit} 次 ({status})"
+            )
+        event.set_result(
+            MessageEventResult().message("⏰ 时间段限制配置列表：\n" + "\n".join(lines))
+        )
 
     @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("timeperiod add")
+    @limit_timeperiod_group.command("add")
     async def limit_timeperiod_add(
         self,
         event: AstrMessageEvent,
@@ -3377,307 +1105,897 @@ class DailyLimitPlugin(star.Star):
         limit: int = None,
     ):
         """添加时间段限制（仅管理员）"""
-        with self.config_loader.lock:
-            if not all([start_time, end_time, limit]):
-                event.set_result(
-                    MessageEventResult().message(
-                        "用法: /limit timeperiod add <开始时间> <结束时间> <限制次数>"
-                    )
+        if start_time is None or end_time is None or limit is None:
+            event.set_result(
+                MessageEventResult().message(
+                    "用法: /limit timeperiod add <开始时间> <结束时间> <限制次数>"
                 )
-                return
-
-            try:
-                # 验证时间格式
-                datetime.datetime.strptime(start_time, "%H:%M")
-                datetime.datetime.strptime(end_time, "%H:%M")
-
-                # 验证限制次数
-                limit = int(limit)
-                if limit < 1:
-                    event.set_result(MessageEventResult().message("限制次数必须大于0"))
-                    return
-
-                # 添加时间段限制
-                new_period = {
-                    "start_time": start_time,
-                    "end_time": end_time,
-                    "limit": limit,
-                    "enabled": True,
-                }
-
-                self.time_period_mgr.before_time_period_change()
-                self.time_period_limits.append(new_period)
-                self._save_time_period_limits()
-
-                event.set_result(
-                    MessageEventResult().message(
-                        f"✅ 已添加时间段限制: {start_time} - {end_time}: {limit} 次"
-                    )
+            )
+            return
+        parsed_start = parse_reset_time(start_time)
+        parsed_end = parse_reset_time(end_time)
+        if parsed_start is None or parsed_end is None:
+            event.set_result(
+                MessageEventResult().message(
+                    "时间格式错误，请使用 HH:MM 格式（如 09:00）"
                 )
+            )
+            return
+        if limit < 1:
+            event.set_result(MessageEventResult().message("限制次数必须大于0"))
+            return
+        norm_start = parsed_start.strftime("%H:%M")
+        norm_end = parsed_end.strftime("%H:%M")
 
-            except ValueError as e:
-                if "does not match format" in str(e):
-                    event.set_result(
-                        MessageEventResult().message(
-                            "时间格式错误，请使用 HH:MM 格式（如 09:00）"
-                        )
-                    )
-                else:
-                    event.set_result(MessageEventResult().message("限制次数必须为整数"))
+        def mutate(config):
+            windows = self._limits_window_list(config)
+            windows.append(
+                TimeWindow(start_time=norm_start, end_time=norm_end, limit=limit)
+            )
+            config.setdefault("limits", {})["time_period_limits"] = (
+                serialize_time_window_lines(windows)
+            )
+
+        _ok, message = await self._apply_config_edit(
+            mutate,
+            f"✅ 已添加时间段限制: {norm_start} - {norm_end}: {limit} 次",
+        )
+        event.set_result(MessageEventResult().message(message))
+
+    def _mutate_window(self, config, index: int, action: str) -> str | None:
+        """Apply enable/disable/remove to a 1-based window index."""
+        windows = self._limits_window_list(config)
+        if not windows:
+            return "索引无效：当前没有配置任何时间段"
+        if index < 1 or index > len(windows):
+            return f"索引无效，请使用 1-{len(windows)} 之间的数字"
+        window = windows[index - 1]
+        if action == "remove":
+            windows.pop(index - 1)
+        elif action == "enable":
+            windows[index - 1] = TimeWindow(
+                window.start_time, window.end_time, window.limit, True
+            )
+        else:
+            windows[index - 1] = TimeWindow(
+                window.start_time, window.end_time, window.limit, False
+            )
+        config.setdefault("limits", {})["time_period_limits"] = (
+            serialize_time_window_lines(windows)
+        )
+        return None
+
+    async def _window_edit(self, index: int, action: str, ok_text: str) -> str:
+        # Returns the rendered message; _apply_config_edit yields (ok, message).
+        def mutate(config):
+            error = self._mutate_window(config, index, action)
+            if error:
+                raise ActionError(error)
+
+        _ok, message = await self._apply_config_edit(mutate, ok_text)
+        return message
 
     @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("timeperiod remove")
+    @limit_timeperiod_group.command("remove")
     async def limit_timeperiod_remove(self, event: AstrMessageEvent, index: int = None):
         """删除时间段限制（仅管理员）"""
-        with self.config_loader.lock:
-            if index is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit timeperiod remove <索引>")
-                )
-                return
-
-            try:
-                index = int(index) - 1  # 转换为0-based索引
-
-                if index < 0 or index >= len(self.time_period_limits):
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"索引无效，请使用 1-{len(self.time_period_limits)} 之间的数字"
-                        )
-                    )
-                    return
-
-                self.time_period_mgr.before_time_period_change()
-                removed_period = self.time_period_limits.pop(index)
-                self._save_time_period_limits()
-
-                event.set_result(
-                    MessageEventResult().message(
-                        f"✅ 已删除时间段限制: {removed_period['start_time']} - {removed_period['end_time']}"
-                    )
-                )
-
-            except ValueError:
-                event.set_result(MessageEventResult().message("索引必须为整数"))
+        if index is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit timeperiod remove <索引>")
+            )
+            return
+        message = await self._window_edit(
+            index, "remove", f"✅ 已删除第 {index} 个时间段限制"
+        )
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("timeperiod enable")
+    @limit_timeperiod_group.command("enable")
     async def limit_timeperiod_enable(self, event: AstrMessageEvent, index: int = None):
         """启用时间段限制（仅管理员）"""
-        with self.config_loader.lock:
-            if index is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit timeperiod enable <索引>")
-                )
-                return
-
-            try:
-                index = int(index) - 1  # 转换为0-based索引
-
-                if index < 0 or index >= len(self.time_period_limits):
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"索引无效，请使用 1-{len(self.time_period_limits)} 之间的数字"
-                        )
-                    )
-                    return
-
-                self.time_period_mgr.before_time_period_change()
-                self.time_period_limits[index]["enabled"] = True
-                self._save_time_period_limits()
-
-                period = self.time_period_limits[index]
-                event.set_result(
-                    MessageEventResult().message(
-                        f"✅ 已启用时间段限制: {period['start_time']} - {period['end_time']}"
-                    )
-                )
-
-            except ValueError:
-                event.set_result(MessageEventResult().message("索引必须为整数"))
+        if index is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit timeperiod enable <索引>")
+            )
+            return
+        message = await self._window_edit(
+            index, "enable", f"✅ 已启用第 {index} 个时间段限制"
+        )
+        event.set_result(MessageEventResult().message(message))
 
     @filter.permission_type(PermissionType.ADMIN)
-    @limit_command_group.command("timeperiod disable")
+    @limit_timeperiod_group.command("disable")
     async def limit_timeperiod_disable(
         self, event: AstrMessageEvent, index: int = None
     ):
         """禁用时间段限制（仅管理员）"""
-        with self.config_loader.lock:
-            if index is None:
-                event.set_result(
-                    MessageEventResult().message("用法: /limit timeperiod disable <索引>")
+        if index is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit timeperiod disable <索引>")
+            )
+            return
+        message = await self._window_edit(
+            index, "disable", f"✅ 已禁用第 {index} 个时间段限制"
+        )
+        event.set_result(MessageEventResult().message(message))
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_timeperiod_group.command("resetperiod")
+    async def limit_timeperiod_resetperiod(
+        self, event: AstrMessageEvent, user_id: str = None
+    ):
+        """重置用户（或所在群）的当前时段计数（仅管理员）"""
+        if not self._guard_ready_for_write(event):
+            return
+        if user_id is None:
+            event.set_result(
+                MessageEventResult().message(
+                    "用法: /limit timeperiod resetperiod <用户ID>\n"
+                    "说明：清除该用户在当前周期所有时段桶中的计数（私聊与所在群）。"
                 )
-                return
+            )
+            return
+        user_id = str(user_id)
+        now = datetime.datetime.now()
+        cycle = self.rules.clock.cycle_date(now)
+        try:
+            deleted = await self.store.reset_user_windows(cycle, user_id)
+        except StorageError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 重置失败：{exc}"))
+            return
+        if deleted == 0:
+            event.set_result(
+                MessageEventResult().message(f"用户 {user_id} 当前没有时段计数需要重置")
+            )
+        else:
+            event.set_result(
+                MessageEventResult().message(
+                    f"✅ 已重置用户 {user_id} 的时段计数，共清理 {deleted} 个时段桶；"
+                    "当日额度桶未受影响。"
+                )
+            )
 
-            try:
-                index = int(index) - 1  # 转换为0-based索引
+    # -- stats / history / trends / analytics / top / status -----------------
 
-                if index < 0 or index >= len(self.time_period_limits):
+    def _guard_ready(self, event: AstrMessageEvent) -> bool:
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return False
+        if self.migration_state == migration_mod.STATE_PENDING:
+            event.set_result(
+                MessageEventResult().message(
+                    "历史数据尚未迁移确认，统计暂不可用（/limit migration status）"
+                )
+            )
+            return False
+        return True
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("stats")
+    async def limit_stats(self, event: AstrMessageEvent):
+        """显示今日使用统计（仅管理员）"""
+        if not self._guard_ready(event):
+            return
+        now = datetime.datetime.now()
+        cycle = self.rules.clock.cycle_date(now)
+        try:
+            data = await self.stats.overview(cycle, self.migration_state)
+        except QueryError:
+            event.set_result(
+                MessageEventResult().message("获取统计信息失败，请稍后重试")
+            )
+            return
+        totals = data["totals"]
+        event.set_result(
+            MessageEventResult().message(
+                "📊 今日统计信息：\n"
+                f"• 活跃用户数: {totals['active_users']}\n"
+                f"• 活跃群组数: {totals['active_groups']}\n"
+                f"• 放行请求总数: {totals['total']}\n"
+                f"• 单小时峰值: {totals['peak_hour']}\n"
+                f"• 用户特定限制数: {data['user_limits']}\n"
+                f"• 群组特定限制数: {data['group_limits']}\n"
+                f"• 豁免用户数: {data['exempt_users']}\n"
+                f"• 生效封禁数: {len(data['blocks'])}"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("history")
+    async def limit_history(
+        self, event: AstrMessageEvent, user_id: str = None, days: int = 7
+    ):
+        """查询使用历史（仅管理员）"""
+        if not self._guard_ready(event):
+            return
+        days = max(1, min(int(days), 30))
+        now = datetime.datetime.now()
+        try:
+            if user_id:
+                records = await self.stats.user_history(str(user_id), days, now)
+                records = {k: v for k, v in records.items() if v > 0}
+                if not records:
                     event.set_result(
                         MessageEventResult().message(
-                            f"索引无效，请使用 1-{len(self.time_period_limits)} 之间的数字"
+                            f"用户 {user_id} 在最近{days}天内没有使用记录"
                         )
                     )
                     return
-
-                self.time_period_mgr.before_time_period_change()
-                self.time_period_limits[index]["enabled"] = False
-                self._save_time_period_limits()
-
-                period = self.time_period_limits[index]
+                lines = "\n".join(
+                    f"• {date}: {count}次"
+                    for date, count in sorted(records.items(), reverse=True)
+                )
                 event.set_result(
                     MessageEventResult().message(
-                        f"✅ 已禁用时间段限制: {period['start_time']} - {period['end_time']}"
+                        f"📊 用户 {user_id} 最近{days}天使用历史（按记账周期）：\n{lines}"
                     )
                 )
-
-            except ValueError:
-                event.set_result(MessageEventResult().message("索引必须为整数"))
-
-    def _save_time_period_limits(self):
-        """保存时间段限制配置到配置文件（新格式：开始时间-结束时间:限制次数:是否启用）"""
-        with self.config_loader.lock:
-            try:
-                # 构建新的文本格式配置
-                lines = []
-                for period in self.time_period_limits:
-                    line = f"{period['start_time']}-{period['end_time']}:{period['limit']}:{str(period['enabled']).lower()}"
-                    lines.append(line)
-
-                # 更新配置对象
-                self.config["limits"]["time_period_limits"] = "\n".join(lines)
-                # 保存到配置文件
-                self.config.save_config()
-                self._log_info(
-                    "已保存时间段限制配置，共 {} 个时间段", len(self.time_period_limits)
+            else:
+                totals = await self.stats.global_history(days, now)
+                totals = {k: v for k, v in totals.items() if v > 0}
+                if not totals:
+                    event.set_result(
+                        MessageEventResult().message(f"最近{days}天内没有使用记录")
+                    )
+                    return
+                lines = "\n".join(
+                    f"• {date}: {count}次"
+                    for date, count in sorted(totals.items(), reverse=True)
                 )
-            except Exception as e:
-                self._log_error("保存时间段限制配置失败: {}", str(e))
+                event.set_result(
+                    MessageEventResult().message(
+                        f"📊 最近{days}天全局使用统计：\n{lines}"
+                    )
+                )
+        except QueryError:
+            event.set_result(
+                MessageEventResult().message("查询历史记录失败，请稍后重试")
+            )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("trends")
+    async def limit_trends(self, event: AstrMessageEvent, period: str = "day"):
+        """使用趋势分析（仅管理员）"""
+        if not self._guard_ready(event):
+            return
+        days_map = {"day": 7, "week": 28, "month": 90}
+        days = days_map.get(period)
+        if days is None:
+            event.set_result(
+                MessageEventResult().message("无效的分析周期，支持：day、week、month")
+            )
+            return
+        try:
+            rows = await self.stats.daily_trend(days, datetime.datetime.now())
+        except QueryError:
+            event.set_result(
+                MessageEventResult().message("获取趋势数据失败，请稍后重试")
+            )
+            return
+        active_rows = [row for row in rows if row["total"] > 0]
+        if not active_rows:
+            event.set_result(
+                MessageEventResult().message(f"暂无{period}周期的趋势数据")
+            )
+            return
+        lines = [
+            f"• {row['date']}: {row['total']}次, 活跃用户 {row['active_users']}"
+            for row in active_rows
+        ]
+        event.set_result(
+            MessageEventResult().message(
+                f"📈 最近{days}天使用趋势（按记账周期，去重活跃数）：\n"
+                + "\n".join(lines)
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("trends_api")
+    async def limit_trends_api(self, event: AstrMessageEvent, period: str = "week"):
+        """趋势 API 数据（同一查询层，仅管理员）"""
+        if not self._guard_ready(event):
+            return
+        days_map = {"day": 7, "week": 28, "month": 90}
+        days = days_map.get(period)
+        if days is None:
+            event.set_result(
+                MessageEventResult().message("无效的分析周期，支持：day、week、month")
+            )
+            return
+        try:
+            rows = await self.stats.daily_trend(days, datetime.datetime.now())
+        except QueryError:
+            event.set_result(
+                MessageEventResult().message("获取趋势数据失败，请稍后重试")
+            )
+            return
+        payload = {
+            "success": True,
+            "period": period,
+            "days": days,
+            "data": rows,
+            "summary": {
+                "total_periods": len(rows),
+                "total_requests": sum(row["total"] for row in rows),
+                "max_active_users": max(
+                    (row["active_users"] for row in rows), default=0
+                ),
+                "max_active_groups": max(
+                    (row["active_groups"] for row in rows), default=0
+                ),
+            },
+        }
+        event.set_result(
+            MessageEventResult().message(
+                f"📊 {period} 趋势数据：\n```json\n"
+                + json.dumps(payload, ensure_ascii=False)
+                + "\n```"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("analytics")
+    async def limit_analytics(self, event: AstrMessageEvent, date_str: str = None):
+        """多维度统计分析（仅管理员）"""
+        if not self._guard_ready(event):
+            return
+        if date_str is None:
+            date_str = self.rules.clock.cycle_date(datetime.datetime.now())
+        try:
+            if len(date_str) != 10:
+                raise ValueError("invalid length")
+            datetime.date.fromisoformat(date_str)
+        except ValueError:
+            event.set_result(MessageEventResult().message("日期格式应为 YYYY-MM-DD"))
+            return
+        try:
+            data = await self.stats.analytics(date_str)
+        except QueryError:
+            event.set_result(
+                MessageEventResult().message("获取分析数据失败，请稍后重试")
+            )
+            return
+        user_usage = data["user_usage"]
+        group_usage = data["group_usage"]
+        message = f"📈 {date_str} 多维度统计分析：\n\n"
+        message += f"🌍 全局统计：\n• 放行请求总数: {data['total']}次\n"
+        if user_usage:
+            average = sum(user_usage.values()) / len(user_usage)
+            message += f"\n👤 用户统计：\n• 活跃用户数: {len(user_usage)}人\n• 平均使用: {average:.1f}次\n"
+        if group_usage:
+            average = sum(group_usage.values()) / len(group_usage)
+            message += f"\n👥 群组统计：\n• 活跃群组数: {len(group_usage)}个\n• 群组平均: {average:.1f}次\n"
+        event.set_result(MessageEventResult().message(message))
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("top")
+    async def limit_top(self, event: AstrMessageEvent, count: int = 10):
+        """使用次数排行榜（仅管理员）"""
+        if not self._guard_ready(event):
+            return
+        count = max(1, min(int(count), 20))
+        cycle = self.rules.clock.cycle_date(datetime.datetime.now())
+        try:
+            ranking = await self.stats.ranking(cycle, count)
+        except QueryError:
+            event.set_result(MessageEventResult().message("获取排行榜失败，请稍后重试"))
+            return
+        if not ranking:
+            event.set_result(MessageEventResult().message("📊 本期暂无使用记录"))
+            return
+        lines = [
+            f"{i}. 用户 {row['user_id']} - {row['total']}次"
+            for i, row in enumerate(ranking, 1)
+        ]
+        event.set_result(
+            MessageEventResult().message(
+                f"🏆 本期使用次数排行榜（前{len(ranking)}名）：\n" + "\n".join(lines)
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("status")
+    async def limit_status_admin(self, event: AstrMessageEvent):
+        """检查插件状态（仅管理员）"""
+        if not self.ready:
+            event.set_result(
+                MessageEventResult().message("❌ 插件未就绪（初始化失败）")
+            )
+            return
+        now = datetime.datetime.now()
+        cycle = self.rules.clock.cycle_date(now)
+        try:
+            data = await self.stats.overview(cycle, self.migration_state)
+        except QueryError:
+            event.set_result(MessageEventResult().message("❌ 存储查询失败"))
+            return
+        totals = data["totals"]
+        event.set_result(
+            MessageEventResult().message(
+                "🔍 插件状态监控报告\n\n"
+                f"💾 存储状态: ✅ SQLite 已连接\n"
+                f"🔀 迁移状态: {self._migration_state_text()}\n\n"
+                f"⚙️ 配置信息:\n"
+                f"• 默认限制: {data['default_daily_limit']} 次/天\n"
+                f"• 豁免用户数: {data['exempt_users']} 个\n"
+                f"• 群组限制数: {data['group_limits']} 个\n"
+                f"• 用户限制数: {data['user_limits']} 个\n\n"
+                f"📈 本期统计: 活跃用户 {totals['active_users']}, "
+                f"放行请求 {totals['total']}\n"
+                f"🛡️ 生效封禁: {len(data['blocks'])} 个\n"
+                f"⚠️ 规则警告: {len(data['warnings'])} 条"
+            )
+        )
+
+    def _migration_state_text(self) -> str:
+        return {
+            migration_mod.STATE_PENDING: "⚠️ 待迁移确认（请求暂不放行）",
+            migration_mod.STATE_IMPORTED: "✅ 已导入历史快照",
+            migration_mod.STATE_FRESH: "✅ 已确认全新开始",
+        }.get(self.migration_state, self.migration_state)
+
+    # -- reset ---------------------------------------------------------------
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("reset")
+    async def limit_reset(
+        self, event: AstrMessageEvent, target: str = "", argument: str = ""
+    ):
+        """重置当期日额度（仅管理员）；period 选项同时清时段桶"""
+        if not self._guard_ready_for_write(event):
+            return
+        if not target:
+            event.set_result(
+                MessageEventResult().message(
+                    "🔄 重置当期日额度：\n"
+                    "• /limit reset all - 重置所有当期额度\n"
+                    "• /limit reset <用户ID> [period] - 重置该用户当期日额度，附加 period 同时清时段额度\n"
+                    "• /limit reset group <群组ID> - 重置群组共享与成员额度\n"
+                    "• /limit timeperiod resetperiod <用户ID> - 只清该用户时段计数\n"
+                    "说明：只清额度桶，不影响使用统计。"
+                )
+            )
+            return
+        target = str(target)
+        operation = target.lower()
+        argument = str(argument or "")
+        include_windows = target.isdigit() and argument.lower() == "period"
+        if argument and operation != "group" and not include_windows:
+            event.set_result(
+                MessageEventResult().message(
+                    "用法: /limit reset all、/limit reset <用户ID> [period] 或 /limit reset group <群组ID>"
+                )
+            )
+            return
+
+        cycle = self.rules.clock.cycle_date(datetime.datetime.now())
+        if operation == "all":
+            try:
+                deleted = await self.store.reset_all_day(cycle)
+            except StorageError as exc:
+                event.set_result(MessageEventResult().message(f"❌ 重置失败：{exc}"))
+                return
+            if deleted == 0:
+                event.set_result(
+                    MessageEventResult().message("✅ 当期没有额度记录需要重置")
+                )
+            else:
+                event.set_result(
+                    MessageEventResult().message(
+                        f"✅ 已重置所有当期额度，共清理 {deleted} 条额度记录（使用统计不受影响）"
+                    )
+                )
+            return
+
+        if operation == "group":
+            group_id = argument
+            if not group_id:
+                event.set_result(
+                    MessageEventResult().message("用法: /limit reset group <群组ID>")
+                )
+                return
+            if not group_id.isdigit():
+                event.set_result(
+                    MessageEventResult().message("❌ 群组ID格式错误，请输入数字ID")
+                )
+                return
+            try:
+                shared, members = await self.store.reset_group_day(cycle, group_id)
+            except StorageError as exc:
+                event.set_result(MessageEventResult().message(f"❌ 重置失败：{exc}"))
+                return
+            total = shared + members
+            if total == 0:
+                event.set_result(
+                    MessageEventResult().message(
+                        f"❌ 未找到群组 {group_id} 的当期额度记录"
+                    )
+                )
+            else:
+                event.set_result(
+                    MessageEventResult().message(
+                        f"✅ 已重置群组 {group_id} 的当期额度（共享桶 {shared}，成员桶 {members}）；"
+                        "使用统计不受影响。"
+                    )
+                )
+            return
+
+        if operation == "period":
+            event.set_result(
+                MessageEventResult().message(
+                    "用法: /limit reset <用户ID> period（period 前需要用户ID）"
+                )
+            )
+            return
+
+        if not target.isdigit():
+            event.set_result(
+                MessageEventResult().message("❌ 用户ID格式错误，请输入数字ID")
+            )
+            return
+        try:
+            deleted = await self.store.reset_user_day(
+                cycle, target, include_windows=include_windows
+            )
+        except StorageError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 重置失败：{exc}"))
+            return
+        if deleted == 0:
+            event.set_result(
+                MessageEventResult().message(f"❌ 未找到用户 {target} 的当期额度记录")
+            )
+            return
+        quota_label = "日额度和时段额度" if include_windows else "日额度"
+        event.set_result(
+            MessageEventResult().message(
+                f"✅ 已重置用户 {target} 的当期{quota_label}，共清理 {deleted} 条记录；"
+                "使用统计不受影响。"
+            )
+        )
+
+    def _guard_ready_for_write(self, event: AstrMessageEvent) -> bool:
+        """Reset-like writes need an importable, ready store."""
+        return self._guard_ready(event)
+
+    # -- security subgroup ---------------------------------------------------
+
+    @limit_command_group.group("security")
+    def limit_security_group(self):
+        """防刷机制管理"""
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("status")
+    async def limit_security_status(self, event: AstrMessageEvent):
+        """查看防刷状态（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        security = self.rules.security
+        try:
+            blocks = await self.guard.list_blocks()
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
+        event.set_result(
+            MessageEventResult().message(
+                "🛡️ 防刷机制状态\n"
+                f"• 当前状态：{'已启用' if security.anti_abuse_enabled else '未启用'}\n"
+                f"• 快速请求阈值：{security.rapid_request_threshold}次/"
+                f"{security.rapid_request_window}秒\n"
+                f"• 连续请求阈值：{security.consecutive_request_threshold}次/"
+                f"{security.consecutive_request_window}秒\n"
+                f"• 自动限制时长：{security.auto_block_duration}秒\n"
+                f"• 生效封禁数：{len(blocks)}\n"
+                "说明：关闭防刷只停止新的封禁，已生效封禁仍按到期时间执行。"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("enable")
+    async def limit_security_enable(self, event: AstrMessageEvent):
+        """启用防刷机制（仅管理员）"""
+
+        def mutate(config):
+            config.setdefault("security", {})["anti_abuse_enabled"] = True
+
+        _ok, message = await self._apply_config_edit(mutate, "✅ 防刷机制已启用")
+        event.set_result(MessageEventResult().message(message))
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("disable")
+    async def limit_security_disable(self, event: AstrMessageEvent):
+        """禁用防刷机制（仅管理员，已生效封禁保留）"""
+
+        def mutate(config):
+            config.setdefault("security", {})["anti_abuse_enabled"] = False
+
+        _ok, message = await self._apply_config_edit(
+            mutate, "✅ 防刷机制已关闭（不再产生新封禁；已生效封禁仍按到期执行）"
+        )
+        event.set_result(MessageEventResult().message(message))
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("config")
+    async def limit_security_config(self, event: AstrMessageEvent):
+        """查看防刷配置（仅管理员）"""
+        security = self.rules.security
+        event.set_result(
+            MessageEventResult().message(
+                "🛡️ 防刷配置（与显示同源）\n"
+                f"• anti_abuse_enabled: {security.anti_abuse_enabled}\n"
+                f"• rapid_request_threshold: {security.rapid_request_threshold}\n"
+                f"• rapid_request_window: {security.rapid_request_window}\n"
+                f"• consecutive_request_threshold: {security.consecutive_request_threshold}\n"
+                f"• consecutive_request_window: {security.consecutive_request_window}\n"
+                f"• auto_block_duration: {security.auto_block_duration}\n"
+                f"• notification_cooldown: {security.notification_cooldown}\n"
+                f"• admin_notification_enabled: {security.admin_notification_enabled}\n"
+                f"• admin_notify UMO 数: {len(security.admin_notify_umos)}\n"
+                "阈值调整请在框架插件配置页编辑。"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("blocklist")
+    async def limit_security_blocklist(self, event: AstrMessageEvent):
+        """查看被限制用户列表（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        try:
+            blocks = await self.guard.list_blocks()
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
+        if not blocks:
+            event.set_result(MessageEventResult().message("当前没有生效的用户限制"))
+            return
+        lines = []
+        for row in blocks:
+            until = time.strftime("%H:%M:%S", time.localtime(row["block_until"]))
+            lines.append(f"- 用户 {row['user_id']}：至 {until}（{row['reason']}）")
+        event.set_result(
+            MessageEventResult().message("当前生效的用户限制：\n" + "\n".join(lines))
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("unblock")
+    async def limit_security_unblock(
+        self, event: AstrMessageEvent, user_id: str = None
+    ):
+        """解除用户限制（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        if user_id is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit security unblock <用户ID>")
+            )
+            return
+        try:
+            removed = await self.guard.unblock(str(user_id))
+        except StorageError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 解除封禁失败：{exc}"))
+            return
+        if removed:
+            event.set_result(
+                MessageEventResult().message(f"✅ 已解除用户 {user_id} 的限制")
+            )
+        else:
+            event.set_result(
+                MessageEventResult().message(f"用户 {user_id} 当前没有生效限制")
+            )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_security_group.command("stats")
+    async def limit_security_stats(self, event: AstrMessageEvent, user_id: str = None):
+        """查看用户异常统计（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        if user_id is None:
+            event.set_result(
+                MessageEventResult().message("用法: /limit security stats <用户ID>")
+            )
+            return
+        stats = await self.guard.user_stats(str(user_id))
+        try:
+            block = await self.guard.active_block(str(user_id), time.time())
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
+        lines = [
+            f"用户 {user_id} 异常行为统计：",
+            f"• 累计触发次数: {stats['total_abuse_count']}",
+        ]
+        if stats["last_abuse_time"]:
+            lines.append(
+                "• 最近触发: "
+                + time.strftime(
+                    "%Y-%m-%d %H:%M:%S", time.localtime(stats["last_abuse_time"])
+                )
+            )
+        if block is not None:
+            lines.append(
+                f"• 当前限制中，至 {time.strftime('%H:%M:%S', time.localtime(block.block_until))}"
+            )
+        else:
+            lines.append("• 当前无生效限制")
+        event.set_result(MessageEventResult().message("\n".join(lines)))
+
+    # -- migration -------------------------------------------------------------
+
+    @limit_command_group.group("migration")
+    def limit_migration_group(self):
+        """数据迁移管理"""
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_migration_group.command("status")
+    async def limit_migration_status(self, event: AstrMessageEvent):
+        """查看迁移状态与指引（仅管理员）"""
+        state = self._migration_state_text()
+        if self.migration_state == migration_mod.STATE_PENDING:
+            guide = (
+                "📋 迁移指引：\n"
+                "1. 在旧版（2.8.x）插件上运行导出工具生成快照 JSON\n"
+                "2. /limit migration import <快照JSON路径> 导入\n"
+                "3. 确认无误后请求自动恢复放行\n"
+                "若确定不需要旧数据：/limit migration fresh 确认全新开始\n"
+                "注意：迁移完成前，非豁免请求不会被放行记账。"
+            )
+        else:
+            guide = "如需重新评估历史数据，请备份后联系维护者；不要重复导入不同快照。"
+        event.set_result(
+            MessageEventResult().message(f"🔀 迁移状态：{state}\n\n{guide}")
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_migration_group.command("fresh")
+    async def limit_migration_fresh(self, event: AstrMessageEvent):
+        """确认全新开始（仅管理员，记录操作者）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        if self.migration_state == migration_mod.STATE_IMPORTED:
+            event.set_result(
+                MessageEventResult().message(
+                    "❌ 当前已完成历史快照导入，不可覆盖为全新开始状态。"
+                )
+            )
+            return
+        operator = str(event.get_sender_id())
+        try:
+            await migration_mod.confirm_fresh_start(
+                self.store,
+                operator,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            )
+        except StorageError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 确认失败：{exc}"))
+            return
+        self.migration_state = migration_mod.STATE_FRESH
+        event.set_result(
+            MessageEventResult().message(
+                f"✅ 已确认全新开始（操作者 {operator}，时间已记录）。"
+                "此操作不会删除任何数据，仅标记迁移状态。"
+            )
+        )
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_migration_group.command("import")
+    async def limit_migration_import(self, event: AstrMessageEvent, path: str = None):
+        """导入旧数据快照 JSON（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        if not path:
+            event.set_result(
+                MessageEventResult().message(
+                    "用法: /limit migration import <快照JSON绝对路径>"
+                )
+            )
+            return
+        snapshot_path = Path(path.strip().strip('"'))
+        if not snapshot_path.is_file():
+            event.set_result(
+                MessageEventResult().message(f"❌ 找不到快照文件：{snapshot_path}")
+            )
+            return
+        try:
+            payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            data = migration_mod.verify_snapshot(payload)
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            event.set_result(MessageEventResult().message(f"❌ 快照校验失败：{exc}"))
+            return
+        if data.has_blockers:
+            blocker_lines = [
+                f"- {issue.get('reason', '未知问题')}"
+                for issue in data.issues
+                if issue.get("severity") == "blocker"
+            ]
+            event.set_result(
+                MessageEventResult().message(
+                    "❌ 快照包含阻断问题，拒绝导入：\n" + "\n".join(blocker_lines[:10])
+                )
+            )
+            return
+        try:
+            counts, duplicated = await migration_mod.import_snapshot(
+                self.store,
+                data,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            )
+        except migration_mod.SnapshotError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 导入被拒绝：{exc}"))
+            return
+        except StorageError as exc:
+            event.set_result(
+                MessageEventResult().message(f"❌ 导入失败（已回滚）：{exc}")
+            )
+            return
+        self.migration_state = migration_mod.STATE_IMPORTED
+        if duplicated:
+            event.set_result(
+                MessageEventResult().message(
+                    "ℹ️ 该快照此前已导入，本次为幂等重放，无变更。"
+                )
+            )
+            return
+        event.set_result(
+            MessageEventResult().message(
+                "✅ 快照导入完成：\n"
+                f"• 额度桶 {counts.quota_buckets} 条\n"
+                f"• 日用量 {counts.usage_daily} 条\n"
+                f"• 小时汇总 {counts.usage_hourly} 条\n"
+                f"• 活跃身份 {counts.identities} 条\n"
+                "请求已恢复放行；建议检查 /limit_status 与 Page 概览。"
+            )
+        )
+
+    # -- misc ------------------------------------------------------------------
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @limit_command_group.command("domain")
+    async def limit_domain(self, event: AstrMessageEvent):
+        """查看管理界面入口（仅管理员）"""
+        event.set_result(
+            MessageEventResult().message(
+                "🌐 管理界面入口（3.0 起随宿主 WebUI 提供，不再开放独立端口）\n"
+                f"• 插件页面：{PAGE_HINT}\n"
+                "• 配置编辑：WebUI → 插件 → 每日调用限制 → 配置\n"
+                "认证由宿主 Dashboard 会话负责。"
+            )
+        )
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("checkupdate")
     async def limit_checkupdate(self, event: AstrMessageEvent):
-        """手动检查版本更新（仅管理员）"""
-        try:
-            # 检查版本检查功能是否启用
-            if not self.config["version_check"].get("enabled", True):
-                event.set_result(
-                    MessageEventResult().message(
-                        "❌ 版本检查功能已禁用，请在配置中启用"
-                    )
-                )
-                return
-
-            # 发送检查开始消息
-            event.set_result(MessageEventResult().message("🔍 正在检查版本更新..."))
-
-            # 执行版本检查
-            await self.version_checker.check_version_update()
-
-            # 检查是否有新版本
-            current_version = self.plugin_version
-            if self.version_checker.last_checked_version:
-                if (
-                    self.version_checker._compare_versions(self.version_checker.last_checked_version, current_version)
-                    > 0
-                ):
-                    # 有新版本
-                    update_content = (
-                        self.version_checker.last_checked_version_info.get("content", "暂无更新说明")
-                        if hasattr(self.version_checker, "last_checked_version_info")
-                        else "暂无更新说明"
-                    )
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"AstrBot-每日限制插件 DailyLimit\n\n🎉 检测到新版本可用！\n"
-                            f"📦 当前版本：{current_version}\n"
-                            f"🆕 最新版本：{self.version_checker.last_checked_version}\n"
-                            f"📝 更新内容：{update_content}\n"
-                            f"🔗 下载地址：https://github.com/Sakura520222/astrbot_plugin_dailyLimit"
-                            f"\nCiallo～(∠・ω< )⌒★"
-                        )
-                    )
-                else:
-                    # 已是最新版本
-                    event.set_result(
-                        MessageEventResult().message(
-                            f"✅ 当前已是最新版本：{current_version}\n"
-                            f"📅 最后检查时间：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-                        )
-                    )
-            else:
-                # 检查失败
-                event.set_result(
-                    MessageEventResult().message("❌ 版本检查失败，请稍后重试")
-                )
-
-        except Exception as e:
-            self._handle_error(e, "手动检查版本更新")
-            event.set_result(
-                MessageEventResult().message("❌ 版本检查过程中出现错误，请稍后重试")
+        """插件更新指引（仅管理员）"""
+        event.set_result(
+            MessageEventResult().message(
+                "🔄 插件更新已交由框架插件市场/插件管理页处理：\n"
+                f"• 打开 WebUI → 插件管理，检查「每日调用限制」是否有可用更新\n"
+                f"• 当前版本：{self.plugin_version}\n"
+                "插件不再自行联网检查版本。"
             )
+        )
 
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("version")
     async def limit_version(self, event: AstrMessageEvent):
-        """查看当前插件版本信息（仅管理员）"""
-        try:
-            current_version = self.plugin_version
-
-            # 构建版本信息消息
-            version_msg = "📦 日调用限制插件版本信息\n"
-            version_msg += "══════════════\n\n"
-            version_msg += f"• 当前版本：{current_version}\n"
-            version_msg += "• 原作者：left666\n"
-            version_msg += "• 维护：车厘子小樱 (Sakura520222)\n\n"
-
-            # 添加版本检查状态
-            if not self.config["version_check"].get("enabled", True):
-                version_msg += "🔴 版本检查功能：已禁用\n"
-            else:
-                check_interval = self.config["version_check"].get("check_interval", 60)
-                version_msg += (
-                    f"🟢 版本检查功能：已启用（每 {check_interval} 分钟检查一次）\n"
-                )
-
-                if self.last_checked_version:
-                    if (
-                        self._compare_versions(
-                            self.last_checked_version, current_version
-                        )
-                        > 0
-                    ):
-                        version_msg += f"🆕 检测到新版本：{self.last_checked_version}\n"
-                    else:
-                        version_msg += "✅ 当前已是最新版本\n"
-                else:
-                    version_msg += "⏳ 尚未进行版本检查\n"
-
-            version_msg += "\n💡 使用 /limit checkupdate 手动检查更新"
-
-            event.set_result(MessageEventResult().message(version_msg))
-
-        except Exception as e:
-            self._handle_error(e, "查看版本信息")
-            event.set_result(MessageEventResult().message("❌ 获取版本信息失败"))
-
-    # ASCII艺术字
-    ASCII_ART = """
- ██████████     █████████   █████ █████       █████ █████    █████       █████ ██████   ██████ █████ ███████████
-░░███░░░░███   ███░░░░░███ ░░███ ░░███       ░░███ ░░███    ░░███       ░░███ ░░██████ ██████ ░░███ ░█░░░███░░░█
- ░███   ░░███ ░███    ░███  ░███  ░███        ░░███ ███      ░███        ░███  ░███░█████░███  ░███ ░   ░███  ░ 
- ░███    ░███ ░███████████  ░███  ░███         ░░█████       ░███        ░███  ░███░░███ ░███  ░███     ░███    
- ░███    ░███ ░███░░░░░███  ░███  ░███          ░░███        ░███        ░███  ░███ ░░░  ░███  ░███     ░███    
- ░███    ███  ░███    ░███  ░███  ░███      █    ░███        ░███      █ ░███  ░███      ░███  ░███     ░███    
- ██████████   █████   █████ █████ ███████████    █████       ███████████ █████ █████     █████ █████    █████   
-░░░░░░░░░░   ░░░░░   ░░░░░ ░░░░░ ░░░░░░░░░░░    ░░░░░       ░░░░░░░░░░░ ░░░░░ ░░░░░     ░░░░░ ░░░░░    ░░░░░    
-                                                                                                                
-                                                                                                                                                                                                      
-                                       每日调用限制插件 v2.8.11
-                                  作者: left666 & Sakura520222                  
-    """
+        """查看当前插件版本（仅管理员）"""
+        event.set_result(
+            MessageEventResult().message(
+                "📦 日调用限制插件版本信息\n"
+                "══════════════\n\n"
+                f"• 当前版本：{self.plugin_version}\n"
+                "• 原作者：left666\n"
+                "• 维护：车厘子小樱 (Sakura520222)\n\n"
+                "💡 更新请使用框架插件管理页（/limit checkupdate 查看指引）"
+            )
+        )
 
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self):
-        """AstrBot初始化完成时触发"""
-        self._log_info("{}", self.ASCII_ART)
+        """AstrBot 初始化完成"""
+        logger.info(f"[daily_limit] {self.plugin_version} 已加载（SQLite + 原生 Page）")

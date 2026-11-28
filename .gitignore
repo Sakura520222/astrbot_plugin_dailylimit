@@ -32,3 +32,4 @@ CLAUDE.md
 .pytest_cache/
 .mypy_cache/
 node_modules/
+.test_runtime/

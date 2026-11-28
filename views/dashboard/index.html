@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>每日调用限制</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="dl-header">
+    <div class="dl-brand">
+      <span class="dl-logo" id="dl-logo"></span>
+      <div class="dl-title-wrap">
+        <h1 class="dl-title">每日调用限制</h1>
+        <span class="dl-subtitle" id="dl-version">…</span>
+      </div>
+      <span class="dl-cycle-chip" id="dl-cycle-chip" hidden></span>
+    </div>
+    <nav class="dl-tabs" role="tablist" aria-label="页面导航">
+      <button class="dl-tab is-active" role="tab" aria-selected="true" data-tab="overview" id="tab-overview">概览</button>
+      <button class="dl-tab" role="tab" aria-selected="false" data-tab="users" id="tab-users">用户额度</button>
+      <button class="dl-tab" role="tab" aria-selected="false" data-tab="groups" id="tab-groups">群组额度</button>
+      <button class="dl-tab" role="tab" aria-selected="false" data-tab="trends" id="tab-trends">趋势</button>
+      <button class="dl-tab" role="tab" aria-selected="false" data-tab="config" id="tab-config">配置管理</button>
+    </nav>
+  </header>
+
+  <div class="dl-banner dl-banner-danger" id="dl-banner" hidden></div>
+  <div class="dl-banner dl-banner-warn" id="dl-migration-banner" hidden></div>
+
+  <main class="dl-main">
+    <!-- 概览 -->
+    <section class="dl-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="dl-cards" id="ov-cards"></div>
+      <div class="dl-grid-2">
+        <div class="dl-card-block">
+          <h2 class="dl-block-title">迁移与存储</h2>
+          <div id="ov-migration" class="dl-kv"></div>
+        </div>
+        <div class="dl-card-block">
+          <h2 class="dl-block-title">生效时间段</h2>
+          <div id="ov-windows"></div>
+        </div>
+      </div>
+      <div class="dl-card-block" id="ov-warning-section" hidden>
+        <h2 class="dl-block-title dl-text-warn">规则解析警告</h2>
+        <ul id="ov-warnings" class="dl-warning-list"></ul>
+      </div>
+    </section>
+
+    <!-- 用户额度 -->
+    <section class="dl-panel" id="panel-users" role="tabpanel" aria-labelledby="tab-users" hidden>
+      <div class="dl-toolbar">
+        <div class="dl-segmented" id="users-scope" role="group" aria-label="范围筛选">
+          <button class="dl-seg is-active" data-value="">全部</button>
+          <button class="dl-seg" data-value="private">私聊</button>
+          <button class="dl-seg" data-value="individual">群内独立</button>
+        </div>
+        <input type="text" class="dl-input" id="users-group" placeholder="按群组 ID 筛选" inputmode="numeric">
+        <button class="dl-btn dl-btn-icon" id="users-refresh" type="button" title="刷新"></button>
+        <span class="dl-meta" id="users-meta"></span>
+      </div>
+      <div class="dl-table-wrap" id="users-table"></div>
+      <div class="dl-pager">
+        <button class="dl-btn" id="users-prev" type="button">上一页</button>
+        <span id="users-page"></span>
+        <button class="dl-btn" id="users-next" type="button">下一页</button>
+      </div>
+    </section>
+
+    <!-- 群组额度 -->
+    <section class="dl-panel" id="panel-groups" role="tabpanel" aria-labelledby="tab-groups" hidden>
+      <div class="dl-toolbar">
+        <input type="text" class="dl-input" id="groups-group" placeholder="按群组 ID 筛选" inputmode="numeric">
+        <button class="dl-btn dl-btn-icon" id="groups-refresh" type="button" title="刷新"></button>
+        <span class="dl-meta" id="groups-meta"></span>
+      </div>
+      <div class="dl-table-wrap" id="groups-table"></div>
+      <div class="dl-pager">
+        <button class="dl-btn" id="groups-prev" type="button">上一页</button>
+        <span id="groups-page"></span>
+        <button class="dl-btn" id="groups-next" type="button">下一页</button>
+      </div>
+    </section>
+
+    <!-- 趋势 -->
+    <section class="dl-panel" id="panel-trends" role="tabpanel" aria-labelledby="tab-trends" hidden>
+      <div class="dl-toolbar">
+        <div class="dl-segmented" id="trend-days" role="group" aria-label="趋势范围">
+          <button class="dl-seg" data-value="7">7 天</button>
+          <button class="dl-seg is-active" data-value="28">28 天</button>
+          <button class="dl-seg" data-value="90">90 天</button>
+        </div>
+        <span class="dl-meta" id="trend-note"></span>
+        <span class="dl-flex-spacer"></span>
+        <button class="dl-btn" id="trend-export" type="button">导出 CSV</button>
+      </div>
+      <div class="dl-trend-summary" id="trend-summary"></div>
+      <div class="dl-chart-card">
+        <div id="trend-chart" class="dl-chart" role="img" aria-label="日请求数趋势图"></div>
+      </div>
+      <div class="dl-table-wrap" id="trend-table"></div>
+    </section>
+
+    <!-- 配置管理 -->
+    <section class="dl-panel" id="panel-config" role="tabpanel" aria-labelledby="tab-config" hidden>
+      <p class="dl-hint">修改即时保存并发布到运行快照（聊天指令与本页共用同一配置）；每次操作会记录操作者与时间。消息模板等高级项请前往框架插件配置页。</p>
+      <div class="dl-card-block">
+        <h2 class="dl-block-title">一键预设</h2>
+        <div class="dl-preset-row" id="cf-presets"></div>
+      </div>
+      <div class="dl-grid-2">
+        <div class="dl-card-block">
+          <h2 class="dl-block-title">基础设置</h2>
+          <div id="cf-basic" class="dl-settings"></div>
+        </div>
+        <div class="dl-card-block">
+          <h2 class="dl-block-title">显示与权限</h2>
+          <div id="cf-display" class="dl-settings"></div>
+        </div>
+      </div>
+      <div class="dl-card-block">
+        <h2 class="dl-block-title">防刷机制</h2>
+        <div id="cf-security" class="dl-settings"></div>
+      </div>
+      <div class="dl-grid-2">
+        <div class="dl-card-block">
+          <h2 class="dl-block-title">名单管理</h2>
+          <div id="cf-lists" class="dl-settings"></div>
+        </div>
+        <div class="dl-card-block">
+          <h2 class="dl-block-title">时间段限制</h2>
+          <div id="cf-windows"></div>
+        </div>
+      </div>
+      <div class="dl-card-block">
+        <h2 class="dl-block-title">用户 / 群组专属限额与模式</h2>
+        <div id="cf-rules" class="dl-rules-grid"></div>
+      </div>
+      <div class="dl-card-block">
+        <h2 class="dl-block-title">操作记录（最近 20 条）</h2>
+        <div id="cf-audit"></div>
+      </div>
+      <div class="dl-card-block" id="cf-warning-section" hidden>
+        <h2 class="dl-block-title dl-text-warn">规则解析警告</h2>
+        <ul id="cf-warnings" class="dl-warning-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- 确认弹窗（原生 modal dialog） -->
+  <dialog class="dl-modal" id="dl-modal" aria-labelledby="modal-title" closedby="any">
+    <h1 class="dl-modal-title" id="modal-title"></h1>
+    <div class="dl-modal-body" id="modal-body"></div>
+    <form method="dialog" class="dl-modal-actions">
+      <button class="dl-btn" id="modal-cancel" value="cancel">取消</button>
+      <button class="dl-btn dl-btn-primary" id="modal-confirm" value="confirm">确认</button>
+    </form>
+  </dialog>
+
+  <div class="dl-toasts" id="dl-toasts" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

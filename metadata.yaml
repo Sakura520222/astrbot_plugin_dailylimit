@@ -1,10 +1,11 @@
 name: daily_limit
 display_name: 每日调用限制(重构版)
-desc: 管理用户与群组的大模型调用额度，支持共享与独立计数、时段限制、防刷及 Web 管理。
-version: v2.8.11
+desc: 管理用户与群组的大模型调用额度，支持共享与独立计数、时段限制与防刷；本地 SQLite 存储，管理面板为宿主原生插件页。
+short_desc: 用户/群组每日 LLM 调用额度限制
+version: v3.0.0
 author: 车厘子小樱
 repo: https://github.com/Sakura520222/astrbot_plugin_dailyLimit
-astrbot_version: ">=4.10.0,<5"
+astrbot_version: ">=4.27.0,<5"
 
 tags:
   - 安全
@@ -12,3 +13,9 @@ tags:
   - 实用
   - 管理
   - 使用控制
+
+views:
+  - name: dashboard
+    target: plugin_page
+    title: 每日调用限制
+    description: 额度概览、用户/群组用量、趋势与配置管理
