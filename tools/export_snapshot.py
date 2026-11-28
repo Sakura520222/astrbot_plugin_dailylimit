@@ -38,6 +38,7 @@ USAGE_STATS_PREFIX = "astrbot:usage_stats:"
 SNAPSHOT_FORMAT = "daily_limit_snapshot"
 SNAPSHOT_VERSION = 1
 MAX_HISTORY_DAYS = 90
+MAX_SCAN_KEYS = 200_000
 
 
 def decode(value) -> str:
@@ -173,7 +174,7 @@ def main() -> int:
     # 3. history: usage_record lists (per-identity counts, preferred)
     # ------------------------------------------------------------------
     seen_dates: set[str] = set()
-    for key in sorted(scan_keys(client, f"{USAGE_RECORD_PREFIX}*")):
+    for key in sorted(scan_keys(client, f"{USAGE_RECORD_PREFIX}*", issues)):
         parts = decode(key).split(":")
         if len(parts) != 5:
             issues.append(
@@ -206,7 +207,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 4. history: trend daily hashes (identities; totals when no lists)
     # ------------------------------------------------------------------
-    for key in sorted(scan_keys(client, f"{TREND_DAILY_PREFIX}*")):
+    for key in sorted(scan_keys(client, f"{TREND_DAILY_PREFIX}*", issues)):
         date_str = decode(key).rsplit(":", 1)[-1]
         if not _is_date(date_str):
             continue
@@ -268,7 +269,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 5. hourly totals (count field only; peak_count is not a peak)
     # ------------------------------------------------------------------
-    for key in sorted(scan_keys(client, f"{TREND_HOURLY_PREFIX}*")):
+    for key in sorted(scan_keys(client, f"{TREND_HOURLY_PREFIX}*", issues)):
         hour = decode(key).rsplit(":", 1)[-1]
         if len(hour) != 13:
             continue
@@ -291,7 +292,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 6. usage_stats cross-check (totals only; never inverted into quota)
     # ------------------------------------------------------------------
-    for key in sorted(scan_keys(client, f"{USAGE_STATS_PREFIX}*:global")):
+    for key in sorted(scan_keys(client, f"{USAGE_STATS_PREFIX}*:global", issues)):
         date_str = decode(key).split(":")[2]
         if not _is_date(date_str):
             continue
@@ -376,22 +377,36 @@ def days_ago(date_str: str, now: datetime.datetime) -> int:
     return delta.days
 
 
-def scan_keys(client, pattern: str) -> list:
-    """Bounded SCAN with cursor dedup; read-only."""
-    keys: list = []
-    seen: set = set()
+def scan_keys(client, pattern: str, issues: list[dict]) -> set[bytes]:
+    """Collect unique Redis keys and flag an incomplete scan as blocking.
+
+    Args:
+        client: Redis client configured to return raw bytes.
+        pattern: Redis glob to match.
+        issues: Export issues to include in the snapshot.
+
+    Returns:
+        At most MAX_SCAN_KEYS distinct keys.
+    """
+    keys: set[bytes] = set()
     cursor = 0
     while True:
         cursor, batch = client.scan(cursor=cursor, match=pattern, count=200)
         for key in batch:
-            token = bytes(key)
-            if token not in seen:
-                seen.add(token)
-                keys.append(key)
+            if key in keys:
+                continue
+            if len(keys) == MAX_SCAN_KEYS:
+                issues.append(
+                    {
+                        "severity": "blocker",
+                        "key": pattern,
+                        "reason": f"匹配的 Redis 键超过 {MAX_SCAN_KEYS:,} 个，导出不完整",
+                    }
+                )
+                return keys
+            keys.add(key)
         if cursor in (0, b"0"):
             break
-        if len(keys) > 200_000:
-            break  # hard bound; exporter refuses unbounded namespaces
     return keys
 
 
@@ -405,7 +420,7 @@ def _is_date(value: str) -> bool:
 
 
 def scan_quota(client, pattern: str, cycle: str, rows: list, issues: list) -> None:
-    for key in sorted(scan_keys(client, pattern)):
+    for key in sorted(scan_keys(client, pattern, issues)):
         key_text = decode(key)
         parts = key_text.split(":")
         if len(parts) != 5:
@@ -466,7 +481,7 @@ def scan_windows(
     rows: list,
     issues: list,
 ) -> None:
-    for key in sorted(scan_keys(client, pattern)):
+    for key in sorted(scan_keys(client, pattern, issues)):
         key_text = decode(key)
         parts = key_text.split(":")
         if len(parts) != 6:

@@ -169,24 +169,23 @@ class DailyLimitPlugin(Star):
 
     async def _maintenance_loop(self) -> None:
         """Batch cleanup of expired blocks and stale buckets/history."""
-        while True:
+        while self.ready:
             try:
-                await asyncio.sleep(6 * 3600)
-                if not self.ready:
-                    continue
-                now = datetime.datetime.now()
-                retention = self._retention_days()
-                keep_cycles = self.stats.cycle_list(retention, now)
                 await self.store.cleanup_expired_blocks(time.time())
-                await self.store.cleanup_quota_buckets(
-                    keep_cycles + [self._rules.clock.cycle_date(now)]
-                )
-                await self.store.cleanup_usage_history(keep_cycles)
+                if self.migration_state != migration_mod.STATE_PENDING:
+                    now = datetime.datetime.now()
+                    keep_cycles = self.stats.cycle_list(self._retention_days(), now)
+                    current_cycle = self._rules.clock.cycle_date(now)
+                    if current_cycle not in keep_cycles:
+                        keep_cycles.append(current_cycle)
+                    await self.store.cleanup_quota_buckets(keep_cycles)
+                    await self.store.cleanup_usage_history(keep_cycles)
                 await self.store.prune_audit(500)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - maintenance is best-effort
                 logger.warning(f"[daily_limit] 维护清理失败: {exc}")
+            await asyncio.sleep(6 * 3600)
 
     def _retention_days(self) -> int:
         raw = self.config.get("limits", {}).get("stats_retention_days", 30)
@@ -1473,36 +1472,37 @@ class DailyLimitPlugin(Star):
     @filter.permission_type(PermissionType.ADMIN)
     @limit_command_group.command("reset")
     async def limit_reset(
-        self, event: AstrMessageEvent, user_id: str = "", group_id: str = ""
+        self, event: AstrMessageEvent, target: str = "", argument: str = ""
     ):
         """重置当期日额度（仅管理员）；period 选项同时清时段桶"""
         if not self._guard_ready_for_write(event):
             return
-        if user_id in (None, ""):
+        if not target:
             event.set_result(
                 MessageEventResult().message(
                     "🔄 重置当期日额度：\n"
                     "• /limit reset all - 重置所有当期额度\n"
-                    "• /limit reset <用户ID> - 重置该用户当期日额度\n"
+                    "• /limit reset <用户ID> [period] - 重置该用户当期日额度，附加 period 同时清时段额度\n"
                     "• /limit reset group <群组ID> - 重置群组共享与成员额度\n"
                     "• /limit timeperiod resetperiod <用户ID> - 只清该用户时段计数\n"
                     "说明：只清额度桶，不影响使用统计。"
                 )
             )
             return
-        user_id_str = str(user_id)
-        now = datetime.datetime.now()
-        cycle = self.rules.clock.cycle_date(now)
-
-        if group_id not in (None, "") and user_id_str.lower() != "group":
+        target = str(target)
+        operation = target.lower()
+        argument = str(argument or "")
+        include_windows = target.isdigit() and argument.lower() == "period"
+        if argument and operation != "group" and not include_windows:
             event.set_result(
                 MessageEventResult().message(
-                    "用法: /limit reset all、/limit reset <用户ID> 或 /limit reset group <群组ID>"
+                    "用法: /limit reset all、/limit reset <用户ID> [period] 或 /limit reset group <群组ID>"
                 )
             )
             return
 
-        if user_id_str.lower() == "all":
+        cycle = self.rules.clock.cycle_date(datetime.datetime.now())
+        if operation == "all":
             try:
                 deleted = await self.store.reset_all_day(cycle)
             except StorageError as exc:
@@ -1520,13 +1520,13 @@ class DailyLimitPlugin(Star):
                 )
             return
 
-        if user_id_str.lower() == "group":
-            if group_id in (None, ""):
+        if operation == "group":
+            group_id = argument
+            if not group_id:
                 event.set_result(
                     MessageEventResult().message("用法: /limit reset group <群组ID>")
                 )
                 return
-            group_id = str(group_id)
             if not group_id.isdigit():
                 event.set_result(
                     MessageEventResult().message("❌ 群组ID格式错误，请输入数字ID")
@@ -1553,7 +1553,7 @@ class DailyLimitPlugin(Star):
                 )
             return
 
-        if user_id_str.lower() == "period":
+        if operation == "period":
             event.set_result(
                 MessageEventResult().message(
                     "用法: /limit reset <用户ID> period（period 前需要用户ID）"
@@ -1561,27 +1561,28 @@ class DailyLimitPlugin(Star):
             )
             return
 
-        if not user_id_str.isdigit():
+        if not target.isdigit():
             event.set_result(
                 MessageEventResult().message("❌ 用户ID格式错误，请输入数字ID")
             )
             return
         try:
-            deleted = await self.store.reset_user_day(cycle, user_id_str)
+            deleted = await self.store.reset_user_day(
+                cycle, target, include_windows=include_windows
+            )
         except StorageError as exc:
             event.set_result(MessageEventResult().message(f"❌ 重置失败：{exc}"))
             return
         if deleted == 0:
             event.set_result(
-                MessageEventResult().message(
-                    f"❌ 未找到用户 {user_id_str} 的当期额度记录"
-                )
+                MessageEventResult().message(f"❌ 未找到用户 {target} 的当期额度记录")
             )
             return
+        quota_label = "日额度和时段额度" if include_windows else "日额度"
         event.set_result(
             MessageEventResult().message(
-                f"✅ 已重置用户 {user_id_str} 的当期日额度，共清理 {deleted} 条记录；"
-                "如还需清时段计数请使用 /limit timeperiod resetperiod <用户ID>。"
+                f"✅ 已重置用户 {target} 的当期{quota_label}，共清理 {deleted} 条记录；"
+                "使用统计不受影响。"
             )
         )
 

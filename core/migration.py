@@ -82,7 +82,8 @@ def verify_snapshot(payload: object) -> SnapshotData:
         raise SnapshotError("快照必须是 JSON 对象")
     if payload.get("format") != "daily_limit_snapshot":
         raise SnapshotError("快照格式标识不正确")
-    if int(payload.get("version", 0)) != 1:
+    version = payload.get("version")
+    if type(version) is not int or version != 1:
         raise SnapshotError("快照版本不支持")
     snapshot_id = payload.get("snapshot_id")
     if not isinstance(snapshot_id, str) or not snapshot_id:

@@ -308,6 +308,9 @@ class Store:
                 )
                 await db.commit()
                 return cursor.rowcount
+            except asyncio.CancelledError:
+                await db.rollback()
+                raise
             except Exception as exc:
                 await db.rollback()
                 raise StorageError(f"清理审计日志失败: {exc}") from exc
@@ -913,6 +916,9 @@ class Store:
                 )
                 await db.commit()
                 return cursor.rowcount
+            except asyncio.CancelledError:
+                await db.rollback()
+                raise
             except Exception as exc:
                 await db.rollback()
                 raise StorageError(f"清理过期封禁失败: {exc}") from exc
@@ -940,6 +946,9 @@ class Store:
                 )
                 await db.commit()
                 return cursor.rowcount
+            except asyncio.CancelledError:
+                await db.rollback()
+                raise
             except Exception as exc:
                 await db.rollback()
                 raise StorageError(f"清理过期额度桶失败: {exc}") from exc
@@ -983,6 +992,9 @@ class Store:
                 counts["active_identity"] = cursor.rowcount
                 await db.commit()
                 return counts
+            except asyncio.CancelledError:
+                await db.rollback()
+                raise
             except Exception as exc:
                 await db.rollback()
                 raise StorageError(f"清理历史统计失败: {exc}") from exc

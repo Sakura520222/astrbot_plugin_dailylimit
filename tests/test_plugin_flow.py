@@ -20,11 +20,11 @@ try:
 except ImportError:
     HAS_AIOSQLITE = False
 
-from fake_astrbot import ProviderRequest, request as fake_request
+from fake_astrbot import ProviderRequest
+from fake_astrbot import request as fake_request
 from helpers import (
     FakeEvent,
     build_plugin,
-    import_plugin_main,
     isolated_data_root,
     plugin_module,
 )
@@ -408,6 +408,92 @@ class TestConfigEdits(PluginFlowCase):
         self.assertEqual(daily_after, 0, "window admits never create a daily bucket")
 
 
+class TestResetCommand(PluginFlowCase):
+    def test_period_option_clears_both_user_buckets(self):
+        async def scenario():
+            plugin = build_plugin()
+            await plugin.initialize()
+            try:
+                await plugin.limit_migration_fresh(admin_event())
+                cycle = plugin.rules.clock.cycle_date(datetime.datetime.now())
+                daily = BucketKey(cycle, "private", "", "", "20")
+                window = BucketKey(cycle, "individual", "window", "100", "20")
+                shared = BucketKey(cycle, "shared", "window", "20", "")
+                other = BucketKey(cycle, "individual", "window", "100", "21")
+                for bucket in (daily, window, shared, other):
+                    await plugin.store.admit(
+                        bucket,
+                        5,
+                        cycle,
+                        f"{cycle}-12",
+                        bucket.user_id or "20",
+                        bucket.group_id or None,
+                    )
+
+                invalid = admin_event()
+                await plugin.limit_reset(invalid, "all", "period")
+                self.assertIn("用法", invalid.result)
+                self.assertEqual(await plugin.store.bucket_used(daily), 1)
+
+                event = admin_event()
+                await plugin.limit_reset(event, "20")
+                self.assertIn("当期日额度", event.result)
+                self.assertEqual(await plugin.store.bucket_used(daily), 0)
+                self.assertEqual(await plugin.store.bucket_used(window), 1)
+                await plugin.store.admit(daily, 5, cycle, f"{cycle}-12", "20", None)
+
+                await plugin.limit_reset(event, "20", "period")
+                self.assertIn("日额度和时段额度", event.result)
+                self.assertEqual(await plugin.store.bucket_used(daily), 0)
+                self.assertEqual(await plugin.store.bucket_used(window), 0)
+                self.assertEqual(await plugin.store.bucket_used(shared), 1)
+                self.assertEqual(await plugin.store.bucket_used(other), 1)
+                self.assertEqual(
+                    (await plugin.store.usage_by_day_total([cycle]))[cycle], 5
+                )
+            finally:
+                await plugin.terminate()
+
+        asyncio.run(scenario())
+
+
+class TestMaintenance(PluginFlowCase):
+    def test_restart_prunes_expired_history_without_waiting_six_hours(self):
+        async def scenario():
+            plugin = build_plugin()
+            old_cycle = "2000-01-01"
+            old_bucket = BucketKey(old_cycle, "private", "", "", "20")
+            migration = plugin_module("core.migration")
+            await plugin.store.open()
+            try:
+                await migration.confirm_fresh_start(plugin.store, "1", "now")
+                await plugin.store.admit(
+                    old_bucket, 5, old_cycle, f"{old_cycle}-12", "20", None
+                )
+            finally:
+                await plugin.store.close()
+
+            plugin = build_plugin()
+            cleaned = asyncio.Event()
+            prune_audit = plugin.store.prune_audit
+
+            async def notify_after_cleanup(keep):
+                result = await prune_audit(keep)
+                cleaned.set()
+                return result
+
+            plugin.store.prune_audit = notify_after_cleanup
+            await plugin.initialize()
+            try:
+                await asyncio.wait_for(cleaned.wait(), timeout=3)
+                self.assertEqual(await plugin.store.bucket_used(old_bucket), 0)
+                self.assertEqual(await plugin.store.usage_daily_rows([old_cycle]), [])
+            finally:
+                await plugin.terminate()
+
+        asyncio.run(scenario())
+
+
 class TestStorageFailure(PluginFlowCase):
     def test_admit_failure_fails_closed(self):
         async def boom(*args, **kwargs):
@@ -473,7 +559,6 @@ class TestPageApi(PluginFlowCase):
     def test_dispatcher_requires_ready_instance(self):
         """The module-level dispatcher resolves the live instance per request."""
         from core.page import _make_dispatcher
-        from fake_astrbot import error_response
 
         async def scenario():
             plugin = build_plugin()

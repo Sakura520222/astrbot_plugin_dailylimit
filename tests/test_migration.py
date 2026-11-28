@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 try:
     import aiosqlite  # noqa: F401
@@ -16,7 +17,8 @@ except ImportError:
     HAS_AIOSQLITE = False
 
 from core import migration as migration_mod
-from core.storage import BucketKey, StorageError, Store
+from core.storage import BucketKey, Store
+from tools import export_snapshot
 
 
 def sample_payload(**overrides):
@@ -67,6 +69,12 @@ class TestVerifySnapshot(unittest.TestCase):
         payload["format"] = "something_else"
         with self.assertRaises(migration_mod.SnapshotError):
             migration_mod.verify_snapshot(payload)
+
+    def test_wrong_version_type_rejected(self):
+        for version in (None, {}, [], True, "1", 1.0, 2):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(migration_mod.SnapshotError, "快照版本"):
+                    migration_mod.verify_snapshot(sample_payload(version=version))
 
     def test_tampered_digest_rejected(self):
         payload = sample_payload()
@@ -195,6 +203,24 @@ class TestImport(unittest.TestCase):
         state, record = asyncio.run(scenario())
         self.assertEqual(state, migration_mod.STATE_FRESH)
         self.assertEqual(record["operator"], "admin42")
+
+
+class TestExportScan(unittest.TestCase):
+    @patch.object(export_snapshot, "MAX_SCAN_KEYS", 2)
+    def test_scan_reports_only_a_distinct_key_beyond_the_limit(self):
+        pattern = "astrbot:usage_record:*"
+        for last_batch, expected_blocker in (([b"a"], False), ([b"a", b"c"], True)):
+            with self.subTest(last_batch=last_batch):
+                redis = Mock()
+                redis.scan.side_effect = [(7, [b"a", b"b"]), (0, last_batch)]
+                issues = []
+                keys = export_snapshot.scan_keys(redis, pattern, issues)
+                self.assertEqual(keys, {b"a", b"b"})
+                self.assertEqual(redis.scan.call_count, 2)
+                self.assertEqual(bool(issues), expected_blocker)
+                if expected_blocker:
+                    self.assertEqual(issues[0]["severity"], "blocker")
+                    self.assertEqual(issues[0]["key"], pattern)
 
 
 if __name__ == "__main__":

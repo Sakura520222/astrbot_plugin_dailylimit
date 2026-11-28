@@ -160,13 +160,13 @@
 | 名单 | `exempt/unexempt <用户ID>`、`priority/unpriority <用户ID>`、`list_exempt/list_priority/list_user/list_group` |
 | 文本规则 | `skip_patterns list/add/remove/reset`、`timeperiod list/add/remove/enable/disable/resetperiod`、`resettime get/set/reset`、`messages list/set/reset/reset_all` |
 | 统计 | `stats`、`history [用户ID] [天数]`、`trends day\|week\|month`、`trends_api`、`analytics [日期]`、`top [数量]`、`status` |
-| 重置 | `reset all`、`reset <用户ID>`、`reset group <群组ID>`（只清当期额度桶，不影响统计） |
+| 重置 | `reset all`、`reset <用户ID> [period]`、`reset group <群组ID>`（只清当期额度桶，不影响统计） |
 | 防刷 | `security status/enable/disable/config/blocklist/unblock/stats` |
 | 迁移 | `migration status/fresh/import <快照路径>` |
 | 其他 | `help`、`version`、`checkupdate`（更新指引）、`domain`（页面入口说明） |
 
-`/limit reset <用户ID>` 重置该用户当期日额度（私聊与所在独立群的桶），
-不会误清同号码的共享群桶；`/limit timeperiod resetperiod <用户ID>` 只清时段桶。
+`/limit reset <用户ID>` 重置该用户私聊与独立群的当期日额度。附加 `period` 会同时清除该用户的当期时段额度。共享群额度独立管理。
+`/limit timeperiod resetperiod <用户ID>` 只清该用户的时段额度。
 
 ## 存储
 

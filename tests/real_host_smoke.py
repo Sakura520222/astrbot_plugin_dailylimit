@@ -105,6 +105,7 @@ def main() -> int:
     print(f"import OK: {module.DailyLimitPlugin.__module__}")
 
     # 4) every limit subcommand carries a real ADMIN permission filter
+    from astrbot.core.star.filter.command import CommandFilter
     from astrbot.core.star.filter.permission import (
         PermissionType,
         PermissionTypeFilter,
@@ -113,24 +114,43 @@ def main() -> int:
 
     handlers = star_handlers_registry.get_handlers_by_module_name(module.__name__)
     assert handlers, "no handlers registered with the real host"
-    missing_admin = []
+    commands = {}
     for handler in handlers:
-        name = handler.handler_full_name
-        if not name.startswith("limit_") and not name.startswith("limit."):
-            continue
-        is_group_method = handler.handler_name.endswith("_group")
-        if is_group_method or "command_group" in name:
-            continue
-        has_admin = any(
-            isinstance(f, PermissionTypeFilter)
-            and f.permission_type == PermissionType.ADMIN
-            for f in handler.event_filters
+        for command_filter in handler.event_filters:
+            if not isinstance(command_filter, CommandFilter):
+                continue
+            names = command_filter.get_complete_command_names()
+            if not any(name.startswith("limit ") for name in names):
+                continue
+            assert any(
+                isinstance(f, PermissionTypeFilter)
+                and f.permission_type == PermissionType.ADMIN
+                for f in handler.event_filters
+            ), f"subcommand missing ADMIN: {handler.handler_name}"
+            commands[handler.handler_name] = command_filter
+    assert len(commands) > 20, "limit subcommands missing from real registry"
+    print(
+        f"registration OK: {len(handlers)} handlers, "
+        f"{len(commands)} limit subcommands ADMIN-filtered"
+    )
+
+    # 5) bind reset arguments through the registered host command filter.
+    reset_filter = commands["limit_reset"]
+    for command, expected in (
+        ("limit reset all", {"target": "all", "argument": ""}),
+        ("limit reset 0020", {"target": "0020", "argument": ""}),
+        ("limit reset 0020 period", {"target": "0020", "argument": "period"}),
+        ("limit reset group 0100", {"target": "group", "argument": "0100"}),
+    ):
+        extras = {}
+        event = types.SimpleNamespace(
+            is_at_or_wake_command=True,
+            get_message_str=lambda: command,
+            set_extra=extras.__setitem__,
         )
-        if not has_admin:
-            missing_admin.append(name)
-    assert not missing_admin, f"subcommands missing ADMIN: {missing_admin}"
-    print(f"registration OK: {len(handlers)} handlers, "
-          "all limit subcommands ADMIN-filtered")
+        assert reset_filter.filter(event, {}), command
+        assert extras["parsed_params"] == expected, extras
+    print("reset command argument binding OK")
     return 0
 
 
