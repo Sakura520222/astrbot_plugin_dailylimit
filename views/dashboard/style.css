@@ -6,12 +6,14 @@
   --dl-surface: var(--astrbot-color-surface, #ffffff);
   --dl-surface-2: var(--astrbot-color-surface-2, #f7f8fc);
   --dl-text: var(--astrbot-color-text, #1f2430);
-  --dl-text-dim: var(--astrbot-color-text-dim, #6b7280);
+  /* 次级文字用插件自定的高对比值，不继承宿主 dim 令牌：
+     部分宿主/主题的 text-dim 过灰，移动端暗色下难以阅读。 */
+  --dl-text-dim: #5b6474;
   --dl-primary: var(--astrbot-color-primary, #5b6ef5);
   --dl-primary-weak: color-mix(in srgb, var(--astrbot-color-primary, #5b6ef5) 10%, transparent);
   --dl-border: var(--astrbot-color-border, #e4e6ef);
-  --dl-ok: #22a05c;
-  --dl-warn: #d98a00;
+  --dl-ok: #1f9d55;
+  --dl-warn: #b97709;
   --dl-danger: #d64545;
   --dl-radius: 12px;
   --dl-radius-sm: 8px;
@@ -25,7 +27,7 @@
   --dl-surface: var(--astrbot-color-surface, #1e2027);
   --dl-surface-2: var(--astrbot-color-surface-2, #262932);
   --dl-text: var(--astrbot-color-text, #e8e9ee);
-  --dl-text-dim: var(--astrbot-color-text-dim, #9aa0ae);
+  --dl-text-dim: #b9c0cd;
   --dl-primary: var(--astrbot-color-primary, #7b8cff);
   --dl-primary-weak: color-mix(in srgb, var(--astrbot-color-primary, #7b8cff) 14%, transparent);
   --dl-border: var(--astrbot-color-border, #34363f);
@@ -266,7 +268,7 @@ body {
 
 .dl-kv-row { display: flex; gap: 10px; align-items: baseline; }
 
-.dl-kv-key { color: var(--dl-text-dim); flex: 0 0 auto; font-size: 13px; }
+.dl-kv-key { color: var(--dl-text-dim); flex: 0 0 auto; font-size: 13px; min-width: 72px; }
 
 .dl-kv-value { word-break: break-all; font-variant-numeric: tabular-nums; }
 
@@ -299,6 +301,7 @@ body {
   border-radius: 999px;
   padding: 3px 6px 3px 12px;
   font-size: 13px;
+  color: var(--dl-text);
   font-variant-numeric: tabular-nums;
   max-width: 100%;
 }
@@ -335,7 +338,7 @@ body {
 
 .dl-flex-spacer { flex: 1; }
 
-.dl-meta { color: var(--dl-text-dim); font-size: 12px; }
+.dl-meta { color: var(--dl-text-dim); font-size: 12.5px; }
 
 .dl-input, .dl-input-small {
   font: inherit;
@@ -497,7 +500,7 @@ body {
 
 .dl-setting-name { font-weight: 600; }
 
-.dl-setting-desc { font-size: 12px; color: var(--dl-text-dim); word-break: break-all; }
+.dl-setting-desc { font-size: 12.5px; color: var(--dl-text-dim); word-break: break-all; }
 
 .dl-setting-control { display: flex; align-items: center; gap: 6px; flex: none; }
 
@@ -874,16 +877,24 @@ body {
 
 .dl-warning-list li { color: var(--dl-warn); word-break: break-all; padding: 2px 0; }
 
-.dl-section-note { font-size: 12.5px; color: var(--dl-text-dim); margin-top: 8px; }
+.dl-section-note { font-size: 13px; color: var(--dl-text-dim); margin-top: 8px; }
 
 .dl-spin { animation: dl-rotate 0.9s linear infinite; }
 
 @keyframes dl-rotate { to { transform: rotate(360deg); } }
 
 @media (max-width: 640px) {
+  body { font-size: 14.5px; }
   .dl-card-value { font-size: 20px; }
-  .dl-input { width: 140px; }
   .dl-grid-2 { grid-template-columns: 1fr; }
+  /* 输入控件在小屏占满可用宽度，按钮同行收尾 */
+  .dl-toolbar .dl-input { flex: 1 1 140px; width: auto; min-width: 0; }
+  .dl-add-row .dl-input { flex: 1 1 120px; width: auto; min-width: 0; }
+  .dl-add-row .dl-btn { flex: none; }
+  /* 设置行换行后控件左对齐，跟在描述下方更易扫读 */
   .dl-setting-row { flex-wrap: wrap; }
-  .dl-setting-control { width: 100%; justify-content: flex-end; }
+  .dl-setting-control { width: 100%; justify-content: flex-start; }
+  .dl-setting-desc { font-size: 12.5px; line-height: 1.6; }
+  .dl-table-wrap th, .dl-table-wrap td { padding: 10px 12px; }
+  .dl-section-note { font-size: 13px; }
 }
