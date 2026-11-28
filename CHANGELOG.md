@@ -30,7 +30,7 @@
 
 #### 兼容性
 
-- 宿主要求提升为 `>=4.27.0,<5`；配置模式移除 `redis`、`web_server`、`version_check` 段及无效项，有效规则与防刷字段原样保留；`security.admin_users` 不再读取，请改配 `security.admin_notify`。
+- 宿主要求提升为 `>=4.30.0-beta.1,<5`（原生插件页契约自 PyaBot v4.30.0-beta.1 起，上游 AstrBotDevs 发行版暂不支持插件页）；配置模式移除 `redis`、`web_server`、`version_check` 段及无效项，有效规则与防刷字段原样保留；`security.admin_users` 不再读取，请改配 `security.admin_notify`。
 - 跨宿主 Redis 共享额度的多实例部署没有等价替代：请各实例分别导出、分别导入。
 
 ### v2.8.11（2026.11.02）
