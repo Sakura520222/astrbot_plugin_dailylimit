@@ -47,10 +47,17 @@ class StatsService:
         """Swap the rules snapshot used for limit resolution."""
         self.rules = rules
 
-    def cycle_list(self, days: int, now: datetime.datetime) -> list[str]:
-        """The last ``days`` cycle dates, oldest first, bounded."""
-        days = max(1, min(int(days), MAX_HISTORY_DAYS))
-        clock_date = now.date()
+    def cycle_list(
+        self,
+        days: int,
+        now: datetime.datetime,
+        *,
+        max_days: int = MAX_HISTORY_DAYS,
+    ) -> list[str]:
+        """The last ``days`` cycle dates, oldest first, anchored to the
+        active reset-period cycle."""
+        days = max(1, min(int(days), max_days))
+        clock_date = datetime.date.fromisoformat(self.rules.clock.cycle_date(now))
         return [
             (clock_date - datetime.timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in range(days - 1, -1, -1)
@@ -96,19 +103,35 @@ class StatsService:
             raise QueryError("额度查询失败") from exc
         user_limit_map = dict(self.rules.user_limits)
         group_limit_map = dict(self.rules.group_limits)
+        window_limit_map = {w.window_id: w.limit for w in self.rules.time_windows}
         default_limit = self.rules.default_daily_limit
         results = []
         for row in rows:
             scope = row["scope"]
+            window_id = row["window_id"]
             user_id = row["user_id"]
             group_id = row["group_id"]
             limit = None
             source = ""
-            if scope == "private" and user_id:
-                limit = user_limit_map.get(user_id, default_limit)
-                source = "user" if user_id in user_limit_map else "default"
+            if window_id:
+                if window_id in window_limit_map:
+                    limit = window_limit_map[window_id]
+                    source = "time_period"
+            elif scope == "private" and user_id:
+                if self.rules.is_priority(user_id):
+                    limit = user_limit_map.get(user_id, default_limit)
+                    source = "priority"
+                elif user_id in user_limit_map:
+                    limit = user_limit_map[user_id]
+                    source = "user"
+                else:
+                    limit = default_limit
+                    source = "default"
             elif scope == "individual" and user_id:
-                if user_id in user_limit_map:
+                if self.rules.is_priority(user_id):
+                    limit = user_limit_map.get(user_id, default_limit)
+                    source = "priority"
+                elif user_id in user_limit_map:
                     limit = user_limit_map[user_id]
                     source = "user"
                 elif group_id in group_limit_map:
@@ -128,7 +151,7 @@ class StatsService:
                 {
                     "cycle": row["cycle"],
                     "scope": scope,
-                    "window_id": row["window_id"],
+                    "window_id": window_id,
                     "group_id": group_id,
                     "user_id": user_id,
                     "used": int(row["used"]),

@@ -19,6 +19,7 @@ Command surface (all management commands are ADMIN — regression for the
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime
 import json
 import time
@@ -39,14 +40,14 @@ from astrbot.api.star import Context, Star, StarTools
 from .core import migration as migration_mod
 from .core import page as page_mod
 from .core import render
-from .core.actions import ConfigActions
+from .core.actions import ActionError, ConfigActions
 from .core.cycles import parse_reset_time
 from .core.notify import (
     NotificationThrottle,
     build_block_notice,
     notify_admins,
 )
-from .core.quota import EXCEEDED, QuotaService, StatusView
+from .core.quota import EXCEEDED, QuotaService
 from .core.rules import (
     RulesSnapshot,
     TimeWindow,
@@ -174,12 +175,19 @@ class DailyLimitPlugin(Star):
                 await self.store.cleanup_expired_blocks(time.time())
                 if self.migration_state != migration_mod.STATE_PENDING:
                     now = datetime.datetime.now()
-                    keep_cycles = self.stats.cycle_list(self._retention_days(), now)
+                    keep_cycles = self.stats.cycle_list(
+                        self._retention_days(), now, max_days=365
+                    )
                     current_cycle = self._rules.clock.cycle_date(now)
                     if current_cycle not in keep_cycles:
                         keep_cycles.append(current_cycle)
+                    keep_hourly_dates = list(
+                        dict.fromkeys([*keep_cycles, now.date().strftime("%Y-%m-%d")])
+                    )
                     await self.store.cleanup_quota_buckets(keep_cycles)
-                    await self.store.cleanup_usage_history(keep_cycles)
+                    await self.store.cleanup_usage_history(
+                        keep_cycles, keep_hourly_dates=keep_hourly_dates
+                    )
                 await self.store.prune_audit(500)
             except asyncio.CancelledError:
                 raise
@@ -219,19 +227,27 @@ class DailyLimitPlugin(Star):
 
     async def _apply_config_edit(self, mutator, success_text: str) -> tuple[bool, str]:
         """Apply one config edit atomically: mutate, revalidate, save,
-        publish. On any failure the previous snapshot stays active.
+        publish. On any failure both ``self.config`` and ``self._rules``
+        are restored to their previous state.
 
         Returns:
             ``(ok, message)`` — chat commands render ``message`` either way.
         """
         async with self._edit_lock:
+            backup = copy.deepcopy(dict(self.config))
             try:
                 mutator(self.config)
                 candidate = build_rules_snapshot(
                     self.config.get("limits", {}), self.config.get("security", {})
                 )
                 self.config.save_config()
-            except Exception as exc:  # noqa: BLE001 - report, keep old rules
+            except ActionError as exc:
+                self.config.clear()
+                self.config.update(backup)
+                return False, str(exc)
+            except Exception as exc:  # noqa: BLE001 - report, restore old config
+                self.config.clear()
+                self.config.update(backup)
                 logger.error(f"[daily_limit] 配置保存失败: {exc}")
                 return False, f"❌ 保存失败，已保留原配置：{exc}"
             self._rules = candidate
@@ -268,12 +284,11 @@ class DailyLimitPlugin(Star):
 
         if self.migration_state == migration_mod.STATE_PENDING:
             event.stop_event()
-            await event.send(
-                MessageChain().message(
-                    "📅 每日调用限制插件已升级，但历史额度数据尚未迁移确认。\n"
-                    "请联系管理员执行 /limit migration status 查看迁移指引；"
-                    "在完成确认前请求不会被记账放行。"
-                )
+            await self._safe_send_plain(
+                event,
+                "📅 每日调用限制插件已升级，但历史额度数据尚未迁移确认。\n"
+                "请联系管理员执行 /limit migration status 查看迁移指引；"
+                "在完成确认前请求不会被记账放行。",
             )
             return
 
@@ -282,8 +297,18 @@ class DailyLimitPlugin(Star):
             group_id = str(event.get_group_id())
 
         # 1. Persisted block enforcement (independent of the detector).
-        block = await self.guard.active_block(user_id, now_ts)
+        try:
+            block = await self.guard.active_block(user_id, now_ts)
+        except StorageError as exc:
+            logger.error(f"[daily_limit] 封禁状态读取失败，拒绝请求: {exc}")
+            event.stop_event()
+            await self._safe_send_plain(
+                event,
+                "⚠️ 额度存储暂不可用，本次请求未记账，已按安全策略拒绝。请稍后再试。",
+            )
+            return
         if block is not None:
+            event.stop_event()
             remaining = max(0.0, block.block_until - now_ts)
             await self._send_to_event(
                 event,
@@ -296,19 +321,27 @@ class DailyLimitPlugin(Star):
                     remaining,
                 ),
             )
-            event.stop_event()
             return
 
         # 2. Detection (only when enabled; failures never deny).
         if rules.security.anti_abuse_enabled:
             verdict = await self.guard.observe(user_id, rules.security, now_ts)
             if verdict.is_abuse:
-                block_info = await self.guard.block_user(
-                    user_id,
-                    verdict.reason,
-                    rules.security.auto_block_duration,
-                    now_ts,
-                )
+                event.stop_event()
+                try:
+                    block_info = await self.guard.block_user(
+                        user_id,
+                        verdict.reason,
+                        rules.security.auto_block_duration,
+                        now_ts,
+                    )
+                except StorageError as exc:
+                    logger.error(f"[daily_limit] 写入封禁状态失败，仍拦截请求: {exc}")
+                    await self._safe_send_plain(
+                        event,
+                        "⚠️ 检测到异常请求，当前存储暂不可用，已按安全策略拒绝本次请求。",
+                    )
+                    return
                 await self._send_to_event(
                     event,
                     user_id,
@@ -320,7 +353,6 @@ class DailyLimitPlugin(Star):
                         block_info.duration,
                     ),
                 )
-                event.stop_event()
                 await self._notify_abuse(user_id, verdict.reason, block_info, rules)
                 return
 
@@ -330,10 +362,9 @@ class DailyLimitPlugin(Star):
         except StorageError as exc:
             logger.error(f"[daily_limit] 记账失败，拒绝请求: {exc}")
             event.stop_event()
-            await event.send(
-                MessageChain().message(
-                    "⚠️ 额度存储暂不可用，本次请求未记账，已按安全策略拒绝。请稍后再试。"
-                )
+            await self._safe_send_plain(
+                event,
+                "⚠️ 额度存储暂不可用，本次请求未记账，已按安全策略拒绝。请稍后再试。",
             )
             return
 
@@ -359,39 +390,30 @@ class DailyLimitPlugin(Star):
         rules: RulesSnapshot,
     ) -> None:
         """Deny with the configured template and a cooldown per target."""
+        event.stop_event()
         throttle_key = f"{user_id}_{group_id}" if group_id else f"{user_id}_private"
-        custom = self.config.get("limits", {}).get("custom_messages", {})
-        cooldown_enabled = custom.get("zero_usage_reminder_enabled", True)
-        cooldown = custom.get("zero_usage_reminder_cooldown", 300)
+        cooldown_enabled = rules.display.zero_usage_reminder_enabled
+        cooldown = rules.display.zero_usage_reminder_cooldown
+        now_ts = time.time()
         if cooldown_enabled and not self._exceed_throttle.ready(
-            throttle_key, cooldown, time.time()
+            throttle_key, cooldown, now_ts
         ):
-            event.stop_event()
             return
 
-        status = await self._status_view_for(rules, user_id, group_id)
-        if status is None:
-            event.stop_event()
-            return
         await self._send_to_event(
             event,
             user_id,
-            render.build_exceeded_message(rules, status, event.get_sender_name()),
+            render.build_exceeded_message(rules, decision, event.get_sender_name()),
         )
         if cooldown_enabled:
-            self._exceed_throttle.mark(throttle_key, time.time())
-        event.stop_event()
+            self._exceed_throttle.mark(throttle_key, now_ts)
 
-    async def _status_view_for(
-        self, rules: RulesSnapshot, user_id: str, group_id: str | None
-    ) -> StatusView | None:
+    async def _safe_send_plain(self, event: AstrMessageEvent, text: str) -> None:
+        """Send a plain notice inside a hook without letting send failures escape."""
         try:
-            return await self.quota.status_view(
-                rules, user_id, group_id, datetime.datetime.now()
-            )
-        except StorageError as exc:
-            logger.error(f"[daily_limit] 状态查询失败: {exc}")
-            return None
+            await event.send(MessageChain().message(text))
+        except Exception as exc:  # noqa: BLE001 - denial already happened
+            logger.warning(f"[daily_limit] 发送提示失败（拦截仍生效）: {exc}")
 
     async def _send_to_event(
         self, event: AstrMessageEvent, user_id: str, text: str
@@ -544,17 +566,25 @@ class DailyLimitPlugin(Star):
                 MessageEventResult().message("用法: /limit set <用户ID> <次数>")
             )
             return
+        uid = str(user_id).strip()
+        if not uid or ":" in uid or any(c.isspace() for c in uid):
+            event.set_result(
+                MessageEventResult().message("用户ID格式无效（不能包含冒号或空白）")
+            )
+            return
         if limit < 0:
             event.set_result(MessageEventResult().message("限制次数必须大于或等于0"))
             return
 
         def mutate(config):
             limits = self._limits_text_map(config, "user_limits")
-            limits[str(user_id)] = int(limit)
-            config["limits"]["user_limits"] = serialize_id_limit_lines(limits)
+            limits[uid] = int(limit)
+            config.setdefault("limits", {})["user_limits"] = serialize_id_limit_lines(
+                limits
+            )
 
         _ok, message = await self._apply_config_edit(
-            mutate, f"✅ 已设置用户 {user_id} 的每日调用限制为 {limit} 次"
+            mutate, f"✅ 已设置用户 {uid} 的每日调用限制为 {limit} 次"
         )
         event.set_result(MessageEventResult().message(message))
 
@@ -578,7 +608,9 @@ class DailyLimitPlugin(Star):
         def mutate(config):
             limits = self._limits_text_map(config, "group_limits")
             limits[group_id] = int(limit)
-            config["limits"]["group_limits"] = serialize_id_limit_lines(limits)
+            config.setdefault("limits", {})["group_limits"] = serialize_id_limit_lines(
+                limits
+            )
 
         _ok, message = await self._apply_config_edit(
             mutate, f"✅ 已设置当前群组的每日调用限制为 {limit} 次"
@@ -604,7 +636,9 @@ class DailyLimitPlugin(Star):
         def mutate(config):
             modes = self._limits_mode_map(config)
             modes[group_id] = mode
-            config["limits"]["group_mode_settings"] = serialize_group_mode_lines(modes)
+            config.setdefault("limits", {})["group_mode_settings"] = (
+                serialize_group_mode_lines(modes)
+            )
 
         text = "共享" if mode == "shared" else "独立"
         _ok, message = await self._apply_config_edit(
@@ -626,18 +660,20 @@ class DailyLimitPlugin(Star):
         )
 
     def _limits_text_map(self, config, key: str) -> dict[str, int]:
-        parsed, _ = parse_id_limit_lines(config["limits"].get(key, ""), key)
+        parsed, _ = parse_id_limit_lines(
+            config.setdefault("limits", {}).get(key, ""), key
+        )
         return parsed
 
     def _limits_mode_map(self, config) -> dict[str, str]:
         parsed, _ = parse_group_mode_lines(
-            config["limits"].get("group_mode_settings", "")
+            config.setdefault("limits", {}).get("group_mode_settings", "")
         )
         return parsed
 
     def _limits_window_list(self, config) -> list[TimeWindow]:
         windows, _ = parse_time_window_lines(
-            config["limits"].get("time_period_limits", "")
+            config.setdefault("limits", {}).get("time_period_limits", "")
         )
         return windows
 
@@ -645,16 +681,17 @@ class DailyLimitPlugin(Star):
 
     async def _edit_id_list(self, key: str, user_id: str, add: bool) -> str:
         def mutate(config):
+            limits_cfg = config.setdefault("limits", {})
             current = [
                 str(item).strip()
-                for item in config["limits"].get(key, [])
+                for item in limits_cfg.get(key, [])
                 if str(item).strip()
             ]
             if add and user_id not in current:
                 current.append(user_id)
             elif not add and user_id in current:
                 current.remove(user_id)
-            config["limits"][key] = current
+            limits_cfg[key] = current
 
         action = "加入" if add else "移除"
         noun = {
@@ -792,7 +829,11 @@ class DailyLimitPlugin(Star):
         default_patterns = ["#", "*"]
 
         if action in ("", "list"):
-            patterns = ", ".join(f'"{p}"' for p in self.rules.skip_patterns)
+            patterns = (
+                ", ".join(f'"{p}"' for p in self.rules.skip_patterns)
+                if self.rules.skip_patterns
+                else "无"
+            )
             event.set_result(
                 MessageEventResult().message(
                     f"当前忽略模式：{patterns}\n"
@@ -805,12 +846,17 @@ class DailyLimitPlugin(Star):
             pattern = args[3]
 
             def mutate(config):
-                current = [
-                    str(item) for item in config["limits"].get("skip_patterns", [])
-                ]
+                limits_cfg = config.setdefault("limits", {})
+                seed = (
+                    limits_cfg["skip_patterns"]
+                    if "skip_patterns" in limits_cfg
+                    and limits_cfg["skip_patterns"] is not None
+                    else list(self.rules.skip_patterns)
+                )
+                current = [str(item) for item in seed]
                 if pattern not in current:
                     current.append(pattern)
-                config["limits"]["skip_patterns"] = current
+                limits_cfg["skip_patterns"] = current
 
             _ok, message = await self._apply_config_edit(
                 mutate, f"✅ 已添加忽略模式：'{pattern}'"
@@ -822,12 +868,17 @@ class DailyLimitPlugin(Star):
             pattern = args[3]
 
             def mutate(config):
-                current = [
-                    str(item) for item in config["limits"].get("skip_patterns", [])
-                ]
+                limits_cfg = config.setdefault("limits", {})
+                seed = (
+                    limits_cfg["skip_patterns"]
+                    if "skip_patterns" in limits_cfg
+                    and limits_cfg["skip_patterns"] is not None
+                    else list(self.rules.skip_patterns)
+                )
+                current = [str(item) for item in seed]
                 if pattern in current:
                     current.remove(pattern)
-                config["limits"]["skip_patterns"] = current
+                limits_cfg["skip_patterns"] = current
 
             _ok, message = await self._apply_config_edit(
                 mutate, f"✅ 已移除忽略模式：'{pattern}'"
@@ -838,7 +889,9 @@ class DailyLimitPlugin(Star):
         if action == "reset":
 
             def mutate(config):
-                config["limits"]["skip_patterns"] = list(default_patterns)
+                config.setdefault("limits", {})["skip_patterns"] = list(
+                    default_patterns
+                )
 
             _ok, message = await self._apply_config_edit(
                 mutate,
@@ -899,7 +952,7 @@ class DailyLimitPlugin(Star):
             return
 
         def mutate(config):
-            config["limits"]["daily_reset_time"] = value
+            config.setdefault("limits", {})["daily_reset_time"] = value
 
         _ok, message = await self._apply_config_edit(
             mutate,
@@ -913,9 +966,7 @@ class DailyLimitPlugin(Star):
         """恢复默认重置时间 00:00（仅管理员）"""
 
         def mutate(config):
-            if "daily_reset_time" in config["limits"]:
-                del config["limits"]["daily_reset_time"]
-                config["limits"]["daily_reset_time"] = "00:00"
+            config.setdefault("limits", {})["daily_reset_time"] = "00:00"
 
         _ok, message = await self._apply_config_edit(
             mutate, "✅ 已重置每日重置时间为默认值 00:00"
@@ -928,7 +979,7 @@ class DailyLimitPlugin(Star):
     @limit_command_group.command("messages")
     async def limit_messages(self, event: AstrMessageEvent):
         """管理自定义提醒消息（仅管理员）"""
-        args = event.message_str.strip().split()
+        args = event.message_str.strip().split(None, 4)
         if len(args) < 3 or args[2] in ("", "list"):
             keys = "\n".join(f"• {name}" for name in self._message_template_keys())
             event.set_result(
@@ -948,7 +999,7 @@ class DailyLimitPlugin(Star):
 
         if action == "set" and len(args) > 4:
             key = args[3]
-            content = " ".join(args[4:])
+            content = args[4]
             if key not in valid_keys:
                 event.set_result(
                     MessageEventResult().message(
@@ -958,7 +1009,9 @@ class DailyLimitPlugin(Star):
                 return
 
             def mutate(config):
-                messages = config["limits"].setdefault("custom_messages", {})
+                messages = config.setdefault("limits", {}).setdefault(
+                    "custom_messages", {}
+                )
                 messages[key] = content
 
             _ok, message = await self._apply_config_edit(
@@ -978,7 +1031,7 @@ class DailyLimitPlugin(Star):
                 return
 
             def mutate(config):
-                messages = config["limits"].get("custom_messages", {})
+                messages = config.setdefault("limits", {}).get("custom_messages", {})
                 if isinstance(messages, dict) and key in messages:
                     del messages[key]
 
@@ -991,7 +1044,7 @@ class DailyLimitPlugin(Star):
         if action == "reset_all":
 
             def mutate(config):
-                config["limits"]["custom_messages"] = {}
+                config.setdefault("limits", {})["custom_messages"] = {}
 
             _ok, message = await self._apply_config_edit(
                 mutate, "✅ 已将全部消息模板恢复为默认值"
@@ -1052,14 +1105,16 @@ class DailyLimitPlugin(Star):
         limit: int = None,
     ):
         """添加时间段限制（仅管理员）"""
-        if not all([start_time, end_time, limit]):
+        if start_time is None or end_time is None or limit is None:
             event.set_result(
                 MessageEventResult().message(
                     "用法: /limit timeperiod add <开始时间> <结束时间> <限制次数>"
                 )
             )
             return
-        if parse_reset_time(start_time) is None or parse_reset_time(end_time) is None:
+        parsed_start = parse_reset_time(start_time)
+        parsed_end = parse_reset_time(end_time)
+        if parsed_start is None or parsed_end is None:
             event.set_result(
                 MessageEventResult().message(
                     "时间格式错误，请使用 HH:MM 格式（如 09:00）"
@@ -1069,25 +1124,29 @@ class DailyLimitPlugin(Star):
         if limit < 1:
             event.set_result(MessageEventResult().message("限制次数必须大于0"))
             return
+        norm_start = parsed_start.strftime("%H:%M")
+        norm_end = parsed_end.strftime("%H:%M")
 
         def mutate(config):
             windows = self._limits_window_list(config)
             windows.append(
-                TimeWindow(start_time=start_time, end_time=end_time, limit=limit)
+                TimeWindow(start_time=norm_start, end_time=norm_end, limit=limit)
             )
-            config["limits"]["time_period_limits"] = serialize_time_window_lines(
-                windows
+            config.setdefault("limits", {})["time_period_limits"] = (
+                serialize_time_window_lines(windows)
             )
 
         _ok, message = await self._apply_config_edit(
             mutate,
-            f"✅ 已添加时间段限制: {start_time} - {end_time}: {limit} 次",
+            f"✅ 已添加时间段限制: {norm_start} - {norm_end}: {limit} 次",
         )
         event.set_result(MessageEventResult().message(message))
 
     def _mutate_window(self, config, index: int, action: str) -> str | None:
         """Apply enable/disable/remove to a 1-based window index."""
         windows = self._limits_window_list(config)
+        if not windows:
+            return "索引无效：当前没有配置任何时间段"
         if index < 1 or index > len(windows):
             return f"索引无效，请使用 1-{len(windows)} 之间的数字"
         window = windows[index - 1]
@@ -1101,7 +1160,9 @@ class DailyLimitPlugin(Star):
             windows[index - 1] = TimeWindow(
                 window.start_time, window.end_time, window.limit, False
             )
-        config["limits"]["time_period_limits"] = serialize_time_window_lines(windows)
+        config.setdefault("limits", {})["time_period_limits"] = (
+            serialize_time_window_lines(windows)
+        )
         return None
 
     async def _window_edit(self, index: int, action: str, ok_text: str) -> str:
@@ -1109,7 +1170,7 @@ class DailyLimitPlugin(Star):
         def mutate(config):
             error = self._mutate_window(config, index, action)
             if error:
-                raise ValueError(error)
+                raise ActionError(error)
 
         _ok, message = await self._apply_config_edit(mutate, ok_text)
         return message
@@ -1164,6 +1225,8 @@ class DailyLimitPlugin(Star):
         self, event: AstrMessageEvent, user_id: str = None
     ):
         """重置用户（或所在群）的当前时段计数（仅管理员）"""
+        if not self._guard_ready_for_write(event):
+            return
         if user_id is None:
             event.set_result(
                 MessageEventResult().message(
@@ -1378,7 +1441,11 @@ class DailyLimitPlugin(Star):
             return
         if date_str is None:
             date_str = self.rules.clock.cycle_date(datetime.datetime.now())
-        if len(date_str) != 10 or not date_str.replace("-", "").isdigit():
+        try:
+            if len(date_str) != 10:
+                raise ValueError("invalid length")
+            datetime.date.fromisoformat(date_str)
+        except ValueError:
             event.set_result(MessageEventResult().message("日期格式应为 YYYY-MM-DD"))
             return
         try:
@@ -1600,8 +1667,15 @@ class DailyLimitPlugin(Star):
     @limit_security_group.command("status")
     async def limit_security_status(self, event: AstrMessageEvent):
         """查看防刷状态（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
         security = self.rules.security
-        blocks = await self.guard.list_blocks()
+        try:
+            blocks = await self.guard.list_blocks()
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
         event.set_result(
             MessageEventResult().message(
                 "🛡️ 防刷机制状态\n"
@@ -1665,7 +1739,14 @@ class DailyLimitPlugin(Star):
     @limit_security_group.command("blocklist")
     async def limit_security_blocklist(self, event: AstrMessageEvent):
         """查看被限制用户列表（仅管理员）"""
-        blocks = await self.guard.list_blocks()
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        try:
+            blocks = await self.guard.list_blocks()
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
         if not blocks:
             event.set_result(MessageEventResult().message("当前没有生效的用户限制"))
             return
@@ -1683,12 +1764,19 @@ class DailyLimitPlugin(Star):
         self, event: AstrMessageEvent, user_id: str = None
     ):
         """解除用户限制（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
         if user_id is None:
             event.set_result(
                 MessageEventResult().message("用法: /limit security unblock <用户ID>")
             )
             return
-        removed = await self.guard.unblock(str(user_id))
+        try:
+            removed = await self.guard.unblock(str(user_id))
+        except StorageError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 解除封禁失败：{exc}"))
+            return
         if removed:
             event.set_result(
                 MessageEventResult().message(f"✅ 已解除用户 {user_id} 的限制")
@@ -1702,13 +1790,20 @@ class DailyLimitPlugin(Star):
     @limit_security_group.command("stats")
     async def limit_security_stats(self, event: AstrMessageEvent, user_id: str = None):
         """查看用户异常统计（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
         if user_id is None:
             event.set_result(
                 MessageEventResult().message("用法: /limit security stats <用户ID>")
             )
             return
         stats = await self.guard.user_stats(str(user_id))
-        block = await self.guard.active_block(str(user_id), time.time())
+        try:
+            block = await self.guard.active_block(str(user_id), time.time())
+        except StorageError:
+            event.set_result(MessageEventResult().message("存储暂不可用，请稍后再试"))
+            return
         lines = [
             f"用户 {user_id} 异常行为统计：",
             f"• 累计触发次数: {stats['total_abuse_count']}",
@@ -1758,10 +1853,26 @@ class DailyLimitPlugin(Star):
     @limit_migration_group.command("fresh")
     async def limit_migration_fresh(self, event: AstrMessageEvent):
         """确认全新开始（仅管理员，记录操作者）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
+        if self.migration_state == migration_mod.STATE_IMPORTED:
+            event.set_result(
+                MessageEventResult().message(
+                    "❌ 当前已完成历史快照导入，不可覆盖为全新开始状态。"
+                )
+            )
+            return
         operator = str(event.get_sender_id())
-        await migration_mod.confirm_fresh_start(
-            self.store, operator, datetime.datetime.now().isoformat(timespec="seconds")
-        )
+        try:
+            await migration_mod.confirm_fresh_start(
+                self.store,
+                operator,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            )
+        except StorageError as exc:
+            event.set_result(MessageEventResult().message(f"❌ 确认失败：{exc}"))
+            return
         self.migration_state = migration_mod.STATE_FRESH
         event.set_result(
             MessageEventResult().message(
@@ -1774,6 +1885,9 @@ class DailyLimitPlugin(Star):
     @limit_migration_group.command("import")
     async def limit_migration_import(self, event: AstrMessageEvent, path: str = None):
         """导入旧数据快照 JSON（仅管理员）"""
+        if not self.ready:
+            event.set_result(MessageEventResult().message("插件尚未就绪，请稍后再试"))
+            return
         if not path:
             event.set_result(
                 MessageEventResult().message(

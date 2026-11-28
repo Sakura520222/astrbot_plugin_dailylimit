@@ -48,7 +48,12 @@ def decode(value) -> str:
 
 
 def cycle_date_for(now: datetime.datetime, reset_time: str) -> str:
-    hour, minute = (int(part) for part in reset_time.split(":"))
+    parts = reset_time.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"invalid reset_time: {reset_time!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"invalid reset_time: {reset_time!r}")
     boundary = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if now >= boundary:
         return now.strftime("%Y-%m-%d")
@@ -128,7 +133,14 @@ def main() -> int:
         return 2
 
     now = datetime.datetime.now()
-    cycle = cycle_date_for(now, args.reset_time)
+    try:
+        cycle = cycle_date_for(now, args.reset_time)
+    except ValueError:
+        print(
+            f"--reset-time 格式无效: {args.reset_time!r}（请使用 24 小时制 HH:MM）",
+            file=sys.stderr,
+        )
+        return 2
     issues: list[dict] = []
     quota_rows: list[dict] = []
     usage_rows: list[dict] = []
@@ -411,12 +423,13 @@ def scan_keys(client, pattern: str, issues: list[dict]) -> set[bytes]:
 
 
 def _is_date(value: str) -> bool:
-    return (
-        len(value) == 10
-        and value[4] == "-"
-        and value[7] == "-"
-        and value.replace("-", "").isdigit()
-    )
+    if len(value) != 10 or value[4] != "-" or value[7] != "-":
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def scan_quota(client, pattern: str, cycle: str, rows: list, issues: list) -> None:
@@ -444,6 +457,15 @@ def scan_quota(client, pattern: str, cycle: str, rows: list, issues: list) -> No
                     "severity": "blocker",
                     "key": key_text,
                     "reason": f"额度值非法: {raw_value!r}",
+                }
+            )
+            continue
+        if used < 0:
+            issues.append(
+                {
+                    "severity": "blocker",
+                    "key": key_text,
+                    "reason": f"额度值为负数: {used}",
                 }
             )
             continue
@@ -526,7 +548,28 @@ def scan_windows(
                 }
             )
             continue
-        scope, group_id, user_id = map_scope(group_seg, user_seg)
+        if used < 0:
+            issues.append(
+                {
+                    "severity": "blocker",
+                    "key": key_text,
+                    "reason": f"时段计数为负数: {used}",
+                }
+            )
+            continue
+        if user_seg == "None":
+            if group_seg == "private_chat" or not group_seg:
+                issues.append(
+                    {
+                        "severity": "blocker",
+                        "key": key_text,
+                        "reason": "时段共享桶缺少有效群组 ID，无法安全映射",
+                    }
+                )
+                continue
+            scope, group_id, user_id = "shared", group_seg, ""
+        else:
+            scope, group_id, user_id = map_scope(group_seg, user_seg)
         rows.append(
             {
                 "cycle": cycle,

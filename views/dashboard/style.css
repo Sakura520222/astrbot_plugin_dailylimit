@@ -771,27 +771,34 @@ body {
 
 /* ---------------- modal ---------------- */
 
-.dl-modal-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  background: rgb(10 12 18 / 0.45);
-  backdrop-filter: blur(3px);
-  display: grid;
-  place-items: center;
-  padding: 20px;
-}
-
-.dl-modal {
+dialog.dl-modal {
   background: var(--dl-surface);
+  color: var(--dl-text);
   border: 1px solid var(--dl-border);
   border-radius: var(--dl-radius);
   box-shadow: var(--dl-shadow-lift);
-  width: min(480px, 100%);
+  width: min(480px, calc(100vw - 32px));
   max-height: 80vh;
+  padding: 0;
+  margin: auto;
+  overflow: hidden;
+}
+
+dialog.dl-modal[open] {
   display: flex;
   flex-direction: column;
   animation: dl-pop 0.16s ease-out;
+}
+
+dialog.dl-modal:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.dl-modal::backdrop {
+  background: rgb(10 12 18 / 0.45);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 @keyframes dl-pop {
@@ -815,7 +822,15 @@ body {
   padding: 12px 20px 16px;
 }
 
-.dl-modal-confirm-btn.is-danger { background: var(--dl-danger); border-color: var(--dl-danger); }
+.dl-btn-primary.is-danger {
+  background: var(--dl-danger);
+  border-color: var(--dl-danger);
+}
+
+.dl-btn-primary.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dl-danger) 86%, black);
+  border-color: color-mix(in srgb, var(--dl-danger) 86%, black);
+}
 
 /* diff table in modal */
 

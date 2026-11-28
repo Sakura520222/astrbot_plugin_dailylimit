@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sys
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -72,9 +72,7 @@ def event_message_type(event_type):
 
 def command(name, alias=None, **kwargs):
     def decorator(func):
-        REGISTRY.append(
-            Registration("command", name, func)
-        )
+        REGISTRY.append(Registration("command", name, func))
         return func
 
     return decorator
@@ -325,9 +323,7 @@ def get_astrbot_plugin_data_path() -> str:
 
 def install() -> None:
     """Populate ``sys.modules`` with the fake ``astrbot`` package tree."""
-    if "astrbot" in sys.modules and getattr(
-        sys.modules["astrbot"], "_dl_fake", False
-    ):
+    if "astrbot" in sys.modules and getattr(sys.modules["astrbot"], "_dl_fake", False):
         return
 
     astrbot = types.ModuleType("astrbot")

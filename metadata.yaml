@@ -18,4 +18,4 @@ views:
   - name: dashboard
     target: plugin_page
     title: 每日调用限制
-    description: 额度概览、用户/群组用量、趋势与生效设置（只读）
+    description: 额度概览、用户/群组用量、趋势与配置管理

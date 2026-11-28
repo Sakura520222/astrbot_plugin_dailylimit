@@ -11,7 +11,6 @@ const state = {
   groupsPage: 1,
   requestSeq: 0,
   settings: null,
-  pendingTimers: new Map(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -91,8 +90,19 @@ function toast(message, kind = "ok") {
 
 let modalResolve = null;
 
+function formatDiffValue(value) {
+  if (value === undefined || value === null) return "—";
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  return String(value);
+}
+
 function confirmModal({ title, message, danger = false, diff = null }) {
   return new Promise((resolve) => {
+    const dialog = $("dl-modal");
+    if (modalResolve) {
+      modalResolve(false);
+      modalResolve = null;
+    }
     modalResolve = resolve;
     text($("modal-title"), title);
     const body = $("modal-body");
@@ -112,27 +122,25 @@ function confirmModal({ title, message, danger = false, diff = null }) {
         const tr = el("tr");
         tr.append(
           el("td", "", label),
-          el("td", "", String(current)),
-          el("td", "dl-diff-new", String(next)),
+          el("td", "", formatDiffValue(current)),
+          el("td", "dl-diff-new", formatDiffValue(next)),
         );
         tbody.append(tr);
       }
       table.append(tbody);
       body.append(table);
     }
+    const cancelBtn = $("modal-cancel");
     const confirmBtn = $("modal-confirm");
     confirmBtn.className = `dl-btn dl-btn-primary${danger ? " is-danger" : ""}`;
     text(confirmBtn, danger ? "确认执行" : "确认");
-    $("dl-modal").hidden = false;
+    // Focus safe action on destructive confirmations; primary action otherwise.
+    cancelBtn.autofocus = danger;
+    confirmBtn.autofocus = !danger;
+    dialog.returnValue = "";
+    dialog.showModal();
+    (danger ? cancelBtn : confirmBtn).focus();
   });
-}
-
-function closeModal(result) {
-  $("dl-modal").hidden = true;
-  if (modalResolve) {
-    modalResolve(result);
-    modalResolve = null;
-  }
 }
 
 /* ---------------- theme ---------------- */
@@ -152,15 +160,20 @@ async function postAction(payload, { title, message, danger, diff } = {}) {
     const yes = await confirmModal({ title, message, danger, diff });
     if (!yes) return null;
   }
+  let result;
   try {
-    const result = await bridge.apiPost("config", payload);
+    result = await bridge.apiPost("config", payload);
     toast(result && result.message ? result.message : "操作成功");
-    await loadSettings();
-    return result;
   } catch (error) {
     toast(describeError(error), "error");
     return null;
   }
+  try {
+    await loadSettings();
+  } catch (error) {
+    toast(`刷新设置失败：${error && error.message ? error.message : error}`, "error");
+  }
+  return result;
 }
 
 function describeError(error) {
@@ -220,6 +233,13 @@ function syncMigrationBanner(migrationState) {
 
 async function renderOverview(data) {
   text($("dl-version"), data.plugin_version || "");
+  const cycleChip = $("dl-cycle-chip");
+  if (data.cycle) {
+    text(cycleChip, `周期 ${data.cycle}`);
+    cycleChip.hidden = false;
+  } else {
+    cycleChip.hidden = true;
+  }
   const totals = data.totals || {};
   const cards = [
     { icon: "send", tone: "", label: "放行请求", value: String(totals.total ?? 0), sub: "本期已记账" },
@@ -554,7 +574,13 @@ function makeToggle(checked, onToggle) {
   input.type = "checkbox";
   input.checked = checked;
   const track = el("span", "dl-toggle-track");
-  input.addEventListener("change", () => onToggle(input.checked, input));
+  input.addEventListener("change", () => {
+    const next = input.checked;
+    input.disabled = true;
+    Promise.resolve(onToggle(next, input))
+      .then((res) => { if (!res) input.checked = !next; })
+      .finally(() => { input.disabled = false; });
+  });
   wrap.append(input, track);
   return wrap;
 }
@@ -562,21 +588,28 @@ function makeToggle(checked, onToggle) {
 function makeStepper(value, { min, max, onCommit, width }) {
   const wrap = el("span", "dl-stepper");
   const dec = el("button", "", "−");
+  dec.type = "button";
   const input = document.createElement("input");
   input.type = "number";
   input.value = String(value);
   if (width) input.style.width = `${width}px`;
   const inc = el("button", "", "+");
+  inc.type = "button";
   const commit = (next) => {
     next = Math.max(min, Math.min(max, Math.round(next)));
-    if (next === value) return;
+    if (next === value) {
+      input.value = String(value);
+      return;
+    }
     input.value = String(next);
     setBusy(dec, true);
     setBusy(inc, true);
-    onCommit(next).finally(() => {
-      setBusy(dec, false);
-      setBusy(inc, false);
-    });
+    Promise.resolve(onCommit(next))
+      .then((res) => { if (!res) input.value = String(value); })
+      .finally(() => {
+        setBusy(dec, false);
+        setBusy(inc, false);
+      });
   };
   dec.addEventListener("click", () => commit(Number(input.value) - 1));
   inc.addEventListener("click", () => commit(Number(input.value) + 1));
@@ -625,7 +658,10 @@ function renderPresets(data) {
     };
     card.addEventListener("click", apply);
     card.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") apply();
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        apply();
+      }
     });
     wrap.append(card);
   }
@@ -746,11 +782,14 @@ function renderSecuritySettings(data) {
     ["notification_cooldown", "重复触发时的通知冷却（秒）"],
   ];
   for (const [key, desc] of intFields) {
+    const spec = fieldSpec(key);
+    const min = typeof spec.min === "number" ? spec.min : 1;
+    const max = typeof spec.max === "number" ? spec.max : 604800;
     wrap.append(settingsRow({
-      name: fieldSpec(key).label,
+      name: spec.label,
       desc,
-      control: makeStepper(Number(fields[key] ?? 0), {
-        min: 0, max: 604800, width: 64,
+      control: makeStepper(Number(fields[key] ?? min), {
+        min, max, width: 64,
         onCommit: (value) => setField(key, value),
       }),
     }));
@@ -939,9 +978,10 @@ function renderRulesEditor(data) {
       }),
     ),
     addInputRow("用户 ID", (userId) => {
+      const def = Number(data.fields.default_daily_limit ?? 20);
       postAction(
-        { action: "set_user_limit", user_id: userId, limit: 20 },
-        { title: `为用户 ${userId} 设置专属限额`, message: "将以默认限额 20 次创建，可在表格中继续调整。" },
+        { action: "set_user_limit", user_id: userId, limit: def },
+        { title: `为用户 ${userId} 设置专属限额`, message: `将以默认限额 ${def} 次创建，可在表格中继续调整。` },
       );
     }),
   );
@@ -966,8 +1006,10 @@ function renderRulesEditor(data) {
           postAction({ action: "set_group_limit", group_id: row.group_id, limit: value });
         });
         const control = el("div", "dl-segmented");
+        const effectiveMode = row.mode || "shared";
         for (const [value, label] of [["shared", "共享"], ["individual", "独立"]]) {
-          const seg = el("button", `dl-seg${row.mode === value ? " is-active" : ""}`, label);
+          const seg = el("button", `dl-seg${effectiveMode === value ? " is-active" : ""}`, label);
+          seg.type = "button";
           seg.addEventListener("click", () => {
             postAction({ action: "set_group_mode", group_id: row.group_id, mode: value });
           });
@@ -984,9 +1026,10 @@ function renderRulesEditor(data) {
       }),
     ),
     addInputRow("群组 ID", (groupId) => {
+      const def = Number(data.fields.default_daily_limit ?? 20);
       postAction(
-        { action: "set_group_limit", group_id: groupId, limit: 20 },
-        { title: `为群组 ${groupId} 设置限额`, message: "将以默认限额 20 次创建（共享模式），可在表格中继续调整。" },
+        { action: "set_group_limit", group_id: groupId, limit: def },
+        { title: `为群组 ${groupId} 设置限额`, message: `将以默认限额 ${def} 次创建（共享模式），可在表格中继续调整。` },
       );
     }),
   );
@@ -1043,11 +1086,12 @@ function renderAudit(data) {
 /* ---------------- tab framework ---------------- */
 
 const loaders = {
-  overview: async () => {
+  overview: async (seq) => {
     const data = await bridge.apiGet("overview");
+    if (seq !== state.requestSeq) return;
     await renderOverview(data);
   },
-  users: async () => {
+  users: async (seq) => {
     const params = {
       page: state.usersPage,
       page_size: 20,
@@ -1055,23 +1099,30 @@ const loaders = {
       group: $("users-group").value.trim(),
     };
     const data = await bridge.apiGet("users", params);
+    if (seq !== state.requestSeq) return;
     await renderUsers(data);
   },
-  groups: async () => {
+  groups: async (seq) => {
     const params = {
       page: state.groupsPage,
       scope: "shared",
       group: $("groups-group").value.trim(),
     };
     const data = await bridge.apiGet("groups", params);
+    if (seq !== state.requestSeq) return;
     await renderGroups(data);
   },
-  trends: async () => {
+  trends: async (seq) => {
     const data = await bridge.apiGet("trends", { days: Number(activeSegment("trend-days")) });
+    if (seq !== state.requestSeq) return;
     await renderTrends(data);
   },
-  config: async () => {
-    await loadSettings();
+  config: async (seq) => {
+    const data = await bridge.apiGet("settings");
+    if (seq !== state.requestSeq) return;
+    state.settings = data;
+    renderConfigPanel(data);
+    syncMigrationBanner(data.migration_state);
   },
 };
 
@@ -1096,7 +1147,7 @@ async function loadTab(tab) {
   const panel = $(`panel-${tab}`);
   showSkeleton(panel);
   try {
-    await loaders[tab]();
+    await loaders[tab](seq);
   } catch (error) {
     if (seq !== state.requestSeq) return;
     showError(`加载失败：${error && error.message ? error.message : error}`);
@@ -1187,11 +1238,26 @@ function wireEvents() {
   $("trend-export").replaceChildren(icon("download"), document.createTextNode("导出 CSV"));
   $("trend-export").addEventListener("click", () => exportCsv(Number(activeSegment("trend-days"))));
 
-  $("modal-cancel").addEventListener("click", () => closeModal(false));
-  $("modal-confirm").addEventListener("click", () => closeModal(true));
-  $("dl-modal").addEventListener("click", (event) => {
-    if (event.target === $("dl-modal")) closeModal(false);
+  const dialog = $("dl-modal");
+  dialog.addEventListener("close", () => {
+    const confirmed = dialog.returnValue === "confirm";
+    dialog.returnValue = "";
+    if (modalResolve) {
+      const resolve = modalResolve;
+      modalResolve = null;
+      resolve(confirmed);
+    }
   });
+  // Fallback light-dismiss when native closedby="any" is unsupported (e.g. Safari).
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e); });
+    dialog.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e)) dialog.close("cancel"); });
+  }
 }
 
 async function main() {

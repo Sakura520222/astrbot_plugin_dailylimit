@@ -149,8 +149,6 @@ async def dispatch_config_action(plugin):
     except Exception:  # noqa: BLE001 - malformed body falls back to empty
         payload = {}
     username = str(getattr(request, "username", "") or "unknown")
-    if isinstance(payload, dict):
-        payload.setdefault("_username", username)
     ok, message = await plugin.actions.dispatch(payload, username)
     if not ok:
         return error_response(message, status_code=400)
@@ -186,19 +184,19 @@ async def page_overview(plugin) -> dict:
 async def page_users(plugin) -> dict:
     """User-visible buckets: private + individual rows of the cycle."""
     page, page_size, scope, group = parse_paging()
-    rows = await plugin.stats.bucket_rows(
-        plugin.rules.clock.cycle_date(datetime.datetime.now())
-    )
+    now = datetime.datetime.now()
+    cycle = plugin.rules.clock.cycle_date(now)
+    rows = await plugin.stats.bucket_rows(cycle)
     wanted = {"private", "individual"}
     if scope:
-        wanted = {scope} if scope in wanted else wanted
+        wanted = {scope} if scope in wanted else set()
     rows = [
         row
         for row in rows
         if row["scope"] in wanted and (not group or row["group_id"] == group)
     ]
     result = paginate(_sort_bucket_rows(rows), page, page_size)
-    result["cycle"] = plugin.rules.clock.cycle_date(datetime.datetime.now())
+    result["cycle"] = cycle
     return result
 
 
@@ -247,14 +245,31 @@ async def page_settings(plugin) -> dict:
 
     limits_config = plugin.config.get("limits", {})
     security_config = plugin.config.get("security", {})
+    effective_defaults = {
+        "default_daily_limit": rules.default_daily_limit,
+        "stats_retention_days": plugin._retention_days(),
+        "daily_reset_time": rules.clock.reset_time_text,
+        "usage_tip": rules.display.usage_tip,
+        "show_remaining_count": rules.display.show_remaining_count,
+        "show_progress_bar": rules.display.show_progress_bar,
+        "allow_normal_users_check_limit": bool(
+            limits_config.get("allow_normal_users_check_limit", True)
+        ),
+        "anti_abuse_enabled": rules.security.anti_abuse_enabled,
+        "admin_notification_enabled": rules.security.admin_notification_enabled,
+        "rapid_request_threshold": rules.security.rapid_request_threshold,
+        "rapid_request_window": rules.security.rapid_request_window,
+        "consecutive_request_threshold": rules.security.consecutive_request_threshold,
+        "consecutive_request_window": rules.security.consecutive_request_window,
+        "auto_block_duration": rules.security.auto_block_duration,
+        "notification_cooldown": rules.security.notification_cooldown,
+    }
     fields = {}
     for key in FIELD_SPECS:
-        if FIELD_SECTION[key] == "limits":
-            value = limits_config.get(key)
-        else:
-            value = security_config.get(key)
-        if key == "daily_reset_time":
-            value = rules.clock.reset_time_text
+        section = limits_config if FIELD_SECTION[key] == "limits" else security_config
+        value = section.get(key) if isinstance(section, dict) else None
+        if value is None or key == "daily_reset_time":
+            value = effective_defaults[key]
         fields[key] = value
     try:
         audit = await plugin.store.recent_audit(20)
@@ -277,7 +292,11 @@ async def page_settings(plugin) -> dict:
         # editable payload
         "fields": fields,
         "field_specs": {
-            key: {"label": spec["label"], "type": spec["type"]}
+            key: {
+                "label": spec["label"],
+                "type": spec["type"],
+                **({k: spec[k] for k in ("min", "max") if k in spec}),
+            }
             for key, spec in FIELD_SPECS.items()
         },
         "exempt_users": list(rules.exempt_users),

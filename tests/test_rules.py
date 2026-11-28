@@ -11,7 +11,6 @@ from core.rules import (
     parse_id_limit_lines,
     parse_time_window_lines,
     serialize_id_limit_lines,
-    serialize_time_window_lines,
     window_id_for,
 )
 
@@ -100,12 +99,8 @@ class TestTimeWindows(unittest.TestCase):
     def test_window_id_stable_across_edits(self):
         base = window_id_for("09:00", "12:00")
         self.assertEqual(window_id_for("9:00", "12:00"), base)  # normalization
-        self.assertEqual(
-            TimeWindow("09:00", "12:00", 10, True).window_id, base
-        )
-        self.assertEqual(
-            TimeWindow("09:00", "12:00", 99, False).window_id, base
-        )
+        self.assertEqual(TimeWindow("09:00", "12:00", 10, True).window_id, base)
+        self.assertEqual(TimeWindow("09:00", "12:00", 99, False).window_id, base)
         self.assertNotEqual(window_id_for("09:01", "12:00"), base)
 
     def test_invalid_line_warns(self):
@@ -151,9 +146,7 @@ class TestSnapshot(unittest.TestCase):
         self.assertEqual((limit, source), (5, "priority"))
 
     def test_window_overrides_everything(self):
-        snapshot = self._snapshot(
-            {"time_period_limits": "09:00-12:00:10:true"}
-        )
+        snapshot = self._snapshot({"time_period_limits": "09:00-12:00:10:true"})
         limit, source, window = snapshot.daily_limit_for("11", "100", "10:00")
         self.assertEqual((limit, source), (10, "time_period"))
         self.assertIsNotNone(window)
@@ -184,6 +177,35 @@ class TestSnapshot(unittest.TestCase):
     def test_negative_default_clamped(self):
         snapshot = self._snapshot({"default_daily_limit": -3})
         self.assertEqual(snapshot.default_daily_limit, 0)
+
+    def test_explicit_empty_skip_patterns_stays_empty(self):
+        snapshot = self._snapshot({"skip_patterns": []})
+        self.assertEqual(snapshot.skip_patterns, ())
+        self.assertFalse(snapshot.skip_message("#hello"))
+        # Omitted skip_patterns still falls back to defaults.
+        limits = {"default_daily_limit": 5, "daily_reset_time": "00:00"}
+        default_snapshot = build_rules_snapshot(limits, {})
+        self.assertEqual(default_snapshot.skip_patterns, ("#", "*"))
+
+    def test_non_positive_security_thresholds_clamped_with_warning(self):
+        snapshot = self._snapshot(
+            security={
+                "anti_abuse_enabled": True,
+                "rapid_request_threshold": 0,
+                "rapid_request_window": -5,
+                "consecutive_request_threshold": 0,
+                "consecutive_request_window": 0,
+                "auto_block_duration": 0,
+                "notification_cooldown": -1,
+            }
+        )
+        self.assertEqual(snapshot.security.rapid_request_threshold, 1)
+        self.assertEqual(snapshot.security.rapid_request_window, 1)
+        self.assertEqual(snapshot.security.consecutive_request_threshold, 1)
+        self.assertEqual(snapshot.security.consecutive_request_window, 1)
+        self.assertEqual(snapshot.security.auto_block_duration, 1)
+        self.assertEqual(snapshot.security.notification_cooldown, 0)
+        self.assertGreaterEqual(len(snapshot.warnings), 6)
 
 
 if __name__ == "__main__":

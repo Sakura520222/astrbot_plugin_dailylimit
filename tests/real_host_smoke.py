@@ -38,8 +38,10 @@ def main() -> int:
             None,
         )
         if host_root is None:
-            print("No astrbot sources found (set ASTRBOT_SOURCE or run inside "
-                  "the host repo); skipping real-host smoke.")
+            print(
+                "No astrbot sources found (set ASTRBOT_SOURCE or run inside "
+                "the host repo); skipping real-host smoke."
+            )
             return 0
         sys.path.insert(0, str(host_root))
 
@@ -63,20 +65,22 @@ def main() -> int:
         assert views[0].name == "dashboard", metadata.views
         declared_entry = Path(repo_root) / views[0].entry
         assert declared_entry.is_file(), f"declared entry missing: {declared_entry}"
-        print(f"metadata OK: {metadata.name} {metadata.version} "
-              f"({metadata.astrbot_version}); views declaration parsed: "
-              f"{views[0].name}/{views[0].target}")
+        print(
+            f"metadata OK: {metadata.name} {metadata.version} "
+            f"({metadata.astrbot_version}); views declaration parsed: "
+            f"{views[0].name}/{views[0].target}"
+        )
     else:
-        print(f"metadata OK: {metadata.name} {metadata.version} "
-              f"({metadata.astrbot_version}); no views declaration parsing on "
-              f"this host — page resolves via views/ auto-discovery")
+        print(
+            f"metadata OK: {metadata.name} {metadata.version} "
+            f"({metadata.astrbot_version}); no views declaration parsing on "
+            f"this host — page resolves via views/ auto-discovery"
+        )
 
     # 2) config schema acceptance (types and structure)
     from astrbot.core.config.astrbot_config import AstrBotConfig
 
-    schema = json.loads(
-        (repo_root / "_conf_schema.json").read_text(encoding="utf-8")
-    )
+    schema = json.loads((repo_root / "_conf_schema.json").read_text(encoding="utf-8"))
     config_path = repo_root / ".smoke_config_tmp.json"
     try:
         AstrBotConfig(config_path=str(config_path), schema=schema)

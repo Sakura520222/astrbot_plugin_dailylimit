@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import importlib
 import sys
-import time
 import types
 from pathlib import Path
 
@@ -145,7 +144,9 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def make_request_event(*, user="20", group=None, text="hello", prompt="hello", admin=False):
+def make_request_event(
+    *, user="20", group=None, text="hello", prompt="hello", admin=False
+):
     return FakeEvent(user, group, text, admin)
 
 

@@ -11,11 +11,13 @@ from pathlib import Path
 
 try:
     import aiosqlite  # noqa: F401
+
     HAS_AIOSQLITE = True
 except ImportError:
     HAS_AIOSQLITE = False
 
-from fake_astrbot import ProviderRequest, request as fake_request
+from fake_astrbot import ProviderRequest
+from fake_astrbot import request as fake_request
 from helpers import FakeEvent, build_plugin, isolated_data_root, plugin_module
 
 _storage = plugin_module("core.storage")
@@ -54,7 +56,13 @@ class TestFieldValidation(ActionsCase):
             )
             saved = len(plugin.config.saved)
             snapshot_value = plugin.rules.default_daily_limit
-            return ok, message, saved, snapshot_value, plugin.config["limits"]["default_daily_limit"]
+            return (
+                ok,
+                message,
+                saved,
+                snapshot_value,
+                plugin.config["limits"]["default_daily_limit"],
+            )
 
         ok, message, saved, snapshot_value, config_value = self.run_scenario(scenario)
         self.assertTrue(ok)
@@ -317,7 +325,9 @@ class TestPageConfigEndpoint(ActionsCase):
     def test_post_config_endpoint_end_to_end(self):
         async def scenario(plugin):
             fake_request._json_body = {
-                "action": "set_user_limit", "user_id": "900", "limit": 12,
+                "action": "set_user_limit",
+                "user_id": "900",
+                "limit": 12,
             }
             response = await plugin.handle_page_request("config")
             fake_request._json_body = {"action": "set_field", "key": "nope"}
@@ -337,6 +347,56 @@ class TestPageConfigEndpoint(ActionsCase):
         self.assertIn("presets", settings.data)
         self.assertIn("recent_audit", settings.data)
         self.assertEqual(settings.data["user_limits"].get("900"), 12)
+        # field_specs exposes min/max bounds and fields never leak None defaults
+        self.assertEqual(
+            settings.data["field_specs"]["rapid_request_threshold"]["min"], 1
+        )
+        self.assertEqual(settings.data["fields"]["rapid_request_threshold"], 10)
+
+    def test_client_cannot_spoof_username_or_overwrite_imported_state(self):
+        async def scenario(plugin):
+            fake_request.username = "real_admin"
+            fake_request._json_body = {
+                "action": "migration_fresh",
+                "_username": "spoofed_attacker",
+            }
+            resp = await plugin.handle_page_request("config")
+            record = await plugin.store.get_meta("migration_fresh_confirmed")
+            audit = await plugin.store.recent_audit(1)
+            # Mark imported and confirm migration_fresh is rejected
+            plugin.migration_state = "imported"
+            rejected = await plugin.handle_page_request("config")
+            fake_request._json_body = None
+            return resp, record, audit, rejected
+
+        resp, record, audit, rejected = self.run_scenario(scenario)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("real_admin", record)
+        self.assertNotIn("spoofed_attacker", record)
+        self.assertEqual(audit[0]["username"], "real_admin")
+        self.assertNotIn("spoofed_attacker", audit[0]["detail"])
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("不可覆盖", rejected.data["message"])
+
+    def test_clear_all_skip_patterns_keeps_empty_and_add_preserves_defaults(self):
+        async def scenario(plugin):
+            # Remove default key to verify adding seeds from defaults
+            plugin.config["limits"].pop("skip_patterns", None)
+            await plugin.actions.dispatch(
+                {"action": "add_list_item", "key": "skip_patterns", "item": "!"},
+                "tester",
+            )
+            after_add = plugin.rules.skip_patterns
+            for pat in list(after_add):
+                await plugin.actions.dispatch(
+                    {"action": "remove_list_item", "key": "skip_patterns", "item": pat},
+                    "tester",
+                )
+            return after_add, plugin.rules.skip_patterns
+
+        after_add, after_clear = self.run_scenario(scenario)
+        self.assertEqual(after_add, ("#", "*", "!"))
+        self.assertEqual(after_clear, ())
 
     def test_post_route_registered(self):
         from fake_astrbot import Context
@@ -350,9 +410,7 @@ class TestPageConfigEndpoint(ActionsCase):
             "security": {},
         }
         main.DailyLimitPlugin(context, config)
-        methods = {
-            entry[0]: entry[2] for entry in context.registered_web_apis
-        }
+        methods = {entry[0]: entry[2] for entry in context.registered_web_apis}
         self.assertEqual(methods.get("/daily_limit/config"), ["POST"])
         self.assertEqual(methods.get("/daily_limit/overview"), ["GET"])
 

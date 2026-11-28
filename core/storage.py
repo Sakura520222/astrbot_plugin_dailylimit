@@ -735,13 +735,17 @@ class Store:
         next_day = (
             datetime.date.fromisoformat(cycle) + datetime.timedelta(days=1)
         ).strftime("%Y-%m-%d")
-        reset_hhmm = (reset_time or "00:00").replace(":", "")
+        from .cycles import parse_reset_time
+
+        parsed_reset = parse_reset_time(reset_time) or datetime.time(0, 0)
+        reset_hour = f"{parsed_reset.hour:02d}"
+        next_day_op = "<=" if parsed_reset.minute > 0 else "<"
         async with self._conn().execute(
             "SELECT count FROM usage_hourly WHERE "
             "(hour LIKE ? AND substr(hour, 12, 2) >= ?) "
-            "OR (hour LIKE ? AND substr(hour, 12, 2) < ?) "
+            f"OR (hour LIKE ? AND substr(hour, 12, 2) {next_day_op} ?) "
             "ORDER BY count DESC LIMIT 1",
-            (cycle + "-%", reset_hhmm[:2], next_day + "-%", reset_hhmm[2:]),
+            (cycle + "-%", reset_hour, next_day + "-%", reset_hour),
         ) as cursor:
             row = await cursor.fetchone()
             peak = int(row[0]) if row else 0
@@ -954,16 +958,32 @@ class Store:
                 raise StorageError(f"清理过期额度桶失败: {exc}") from exc
 
     async def cleanup_usage_history(
-        self, keep_cycles: list[str], batch: int = 500
+        self,
+        keep_cycles: list[str],
+        batch: int = 500,
+        keep_hourly_dates: list[str] | None = None,
     ) -> dict[str, int]:
         """Delete usage summaries older than the retention window (batched).
+
+        Args:
+            keep_cycles: Cycle dates to retain in ``usage_daily`` and
+                ``active_identity``.
+            batch: Maximum rows deleted per table in one batch.
+            keep_hourly_dates: Optional calendar dates to retain in
+                ``usage_hourly`` (defaults to ``keep_cycles``; callers with
+                a non-midnight reset pass the current wall-clock date too so
+                post-midnight hours of the active cycle are not pruned).
 
         Returns:
             Deleted row counts per table.
         """
         if not keep_cycles:
             return {}
+        hourly_dates = (
+            keep_hourly_dates if keep_hourly_dates is not None else keep_cycles
+        )
         placeholders = ",".join("?" for _ in keep_cycles)
+        hourly_placeholders = ",".join("?" for _ in hourly_dates)
         async with self._write_lock:
             db = self._conn()
             counts = {"usage_daily": 0, "usage_hourly": 0, "active_identity": 0}
@@ -979,8 +999,8 @@ class Store:
                 cursor = await db.execute(
                     "DELETE FROM usage_hourly WHERE rowid IN ("
                     "SELECT rowid FROM usage_hourly WHERE substr(hour, 1, 10) "
-                    f"NOT IN ({placeholders}) LIMIT ?)",
-                    [*keep_cycles, batch],
+                    f"NOT IN ({hourly_placeholders}) LIMIT ?)",
+                    [*hourly_dates, batch],
                 )
                 counts["usage_hourly"] = cursor.rowcount
                 cursor = await db.execute(

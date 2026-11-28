@@ -148,17 +148,15 @@
     </section>
   </main>
 
-  <!-- 确认弹窗 -->
-  <div class="dl-modal-mask" id="dl-modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <div class="dl-modal">
-      <h3 class="dl-modal-title" id="modal-title"></h3>
-      <div class="dl-modal-body" id="modal-body"></div>
-      <div class="dl-modal-actions">
-        <button class="dl-btn" id="modal-cancel" type="button">取消</button>
-        <button class="dl-btn dl-btn-primary" id="modal-confirm" type="button">确认</button>
-      </div>
-    </div>
-  </div>
+  <!-- 确认弹窗（原生 modal dialog） -->
+  <dialog class="dl-modal" id="dl-modal" aria-labelledby="modal-title" closedby="any">
+    <h1 class="dl-modal-title" id="modal-title"></h1>
+    <div class="dl-modal-body" id="modal-body"></div>
+    <form method="dialog" class="dl-modal-actions">
+      <button class="dl-btn" id="modal-cancel" value="cancel">取消</button>
+      <button class="dl-btn dl-btn-primary" id="modal-confirm" value="confirm">确认</button>
+    </form>
+  </dialog>
 
   <div class="dl-toasts" id="dl-toasts" aria-live="polite"></div>
 

@@ -16,6 +16,7 @@ jobs:
       pull-requests: write
     outputs:
       version: ${{ steps.read_version.outputs.current_version }}
+      commit_sha: ${{ steps.read_version.outputs.commit_sha }}
       release_exists: ${{ steps.check_release.outputs.exists }}
       pr_title: ${{ github.event.pull_request.title }}
       pr_number: ${{ github.event.pull_request.number }}
@@ -79,7 +80,11 @@ jobs:
       
       - name: 提取提交信息到文件
         run: |
-          git log --pretty=format:"%s" ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }} > "${{ runner.temp }}/commits_list.txt"
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            git log --pretty=format:"%s" "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" > "${{ runner.temp }}/commits_list.txt"
+          else
+            git log -n 1 --pretty=format:"%s" > "${{ runner.temp }}/commits_list.txt"
+          fi
           
           echo "📝 提交信息已写入 ${{ runner.temp }}/commits_list.txt"
       
@@ -107,8 +112,10 @@ jobs:
             exit 1
           fi
 
+          COMMIT_SHA=$(git rev-parse HEAD)
           echo "current_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "当前版本: $CURRENT_VERSION"
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "当前版本: $CURRENT_VERSION ($COMMIT_SHA)"
 
           # 获取今天日期
           TODAY=$(date +'%Y-%m-%d')
@@ -194,8 +201,11 @@ jobs:
           PATTERN_NORMAL='^[a-zA-Z]+\([^)]+\):'
           PATTERN_SIMPLE='^[a-zA-Z]+:'
           
-          # 添加 PR 标题作为一个"提交"
-          echo "$TITLE" > "${RUNNER_TEMP}/all_commits.txt"
+          # 添加 PR 标题作为一个"提交"（仅 pull_request 事件）
+          : > "${RUNNER_TEMP}/all_commits.txt"
+          if [ -n "$TITLE" ]; then
+            echo "$TITLE" >> "${RUNNER_TEMP}/all_commits.txt"
+          fi
           
           # 追加 PR 内的所有提交
           if [ -s "$COMMITS_FILE" ]; then
@@ -227,8 +237,8 @@ jobs:
             fi
             
             # 添加到对应类型（不加粗）
-            # 添加 PR 编号（如果还没有）
-            if [[ "$commit_msg" != *"(PR #"* ]]; then
+            # 添加 PR 编号（如果还没有且存在 PR 上下文）
+            if [ -n "$PR_NUM" ] && [[ "$commit_msg" != *"(PR #"* ]]; then
               commit_msg="$commit_msg (PR #${PR_NUM})"
               # 如果有标签，添加标签信息
               if [ -n "$LABELS" ]; then
@@ -382,11 +392,11 @@ jobs:
       contents: write
     
     steps:
-      - name: 检出代码（使用合并后的 main 分支）
+      - name: 检出代码（与上一阶段同一提交）
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: main  # 确保使用的是合并后的 main 分支代码
+          ref: ${{ needs.analyze-and-update-release.outputs.commit_sha }}
       
       - name: 验证项目结构
         run: |
@@ -541,11 +551,16 @@ jobs:
           # 复制 logo（可选）
           [ -f "logo.png" ] && cp logo.png "$RELEASE_DIR/" && echo "- logo.png" >> packaging_manifest.txt
 
+          # 清理任何潜在的字节码缓存
+          find "$RELEASE_DIR" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+
           # 打包完整性断言：核心文件缺失时直接失败，禁止发布坏包
-          for required in main.py core/__init__.py core/storage.py core/quota.py \
-            core/rules.py core/page.py metadata.yaml requirements.txt \
-            _conf_schema.json views/dashboard/index.html views/dashboard/app.js \
-            views/dashboard/style.css; do
+          for required in main.py core/__init__.py core/actions.py core/cycles.py \
+            core/migration.py core/notify.py core/page.py core/quota.py \
+            core/render.py core/rules.py core/security.py core/stats.py \
+            core/storage.py tools/export_snapshot.py metadata.yaml \
+            requirements.txt _conf_schema.json views/dashboard/index.html \
+            views/dashboard/app.js views/dashboard/style.css; do
             if [ ! -f "$RELEASE_DIR/$required" ]; then
               echo "::error::发布包缺少必要文件: $required"
               exit 1

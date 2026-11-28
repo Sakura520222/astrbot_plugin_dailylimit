@@ -19,6 +19,7 @@ double-write (plan 4.2.3).
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -128,12 +129,22 @@ def verify_snapshot(payload: object) -> SnapshotData:
 
 
 def _is_date(value: str) -> bool:
-    return (
-        len(value) == 10
-        and value[4] == "-"
-        and value[7] == "-"
-        and value.replace("-", "").isdigit()
-    )
+    if len(value) != 10 or value[4] != "-" or value[7] != "-":
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_hour(value: str) -> bool:
+    if len(value) != 13 or value[10] != "-":
+        return False
+    if not _is_date(value[:10]):
+        return False
+    hour_text = value[11:13]
+    return hour_text.isdigit() and 0 <= int(hour_text) <= 23
 
 
 def _verify_quota_rows(raw: object) -> list[dict]:
@@ -197,7 +208,7 @@ def _verify_hourly_rows(raw: object) -> list[dict]:
         if not isinstance(row, dict):
             raise SnapshotError("usage_hourly 行必须是对象")
         hour = row.get("hour")
-        if not isinstance(hour, str) or len(hour) != 13:
+        if not isinstance(hour, str) or not _is_hour(hour):
             raise SnapshotError(f"usage_hourly 行 hour 非法: {hour!r}")
         count = row.get("count")
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:

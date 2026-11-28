@@ -232,11 +232,13 @@ class SecuritySettings:
 
 @dataclass(frozen=True)
 class DisplaySettings:
-    """Chat display switches and the custom usage tip."""
+    """Chat display switches, exceeded-reminder cooldown, and usage tip."""
 
     show_remaining_count: bool = True
     show_progress_bar: bool = True
     usage_tip: str = "每日限制次数会在重置时间自动恢复"
+    zero_usage_reminder_enabled: bool = True
+    zero_usage_reminder_cooldown: int = 300
 
 
 @dataclass(frozen=True)
@@ -375,17 +377,25 @@ def build_rules_snapshot(limits: Mapping, security: Mapping | None) -> RulesSnap
         warnings.append(clock_warning)
 
     security = security or {}
+
+    def _clamped_sec_int(key: str, default: int, minimum: int) -> int:
+        val = _as_int(security.get(key), default)
+        if val < minimum:
+            warnings.append(f"security.{key} 小于 {minimum}，已按 {minimum} 处理")
+            return minimum
+        return val
+
     security_settings = SecuritySettings(
         anti_abuse_enabled=_as_bool(security.get("anti_abuse_enabled"), False),
-        rapid_request_threshold=_as_int(security.get("rapid_request_threshold"), 10),
-        rapid_request_window=_as_int(security.get("rapid_request_window"), 10),
-        consecutive_request_threshold=_as_int(
-            security.get("consecutive_request_threshold"), 5
+        rapid_request_threshold=_clamped_sec_int("rapid_request_threshold", 10, 1),
+        rapid_request_window=_clamped_sec_int("rapid_request_window", 10, 1),
+        consecutive_request_threshold=_clamped_sec_int(
+            "consecutive_request_threshold", 5, 1
         ),
-        consecutive_request_window=_as_int(
-            security.get("consecutive_request_window"), 30
+        consecutive_request_window=_clamped_sec_int(
+            "consecutive_request_window", 30, 1
         ),
-        auto_block_duration=_as_int(security.get("auto_block_duration"), 300),
+        auto_block_duration=_clamped_sec_int("auto_block_duration", 300, 1),
         block_notification_template=str(
             security.get(
                 "block_notification_template",
@@ -398,7 +408,7 @@ def build_rules_snapshot(limits: Mapping, security: Mapping | None) -> RulesSnap
             security.get("admin_notification_enabled"), True
         ),
         admin_notify_umos=_as_str_list(security.get("admin_notify")),
-        notification_cooldown=_as_int(security.get("notification_cooldown"), 300),
+        notification_cooldown=_clamped_sec_int("notification_cooldown", 300, 0),
     )
 
     custom_messages_raw = limits.get("custom_messages", {})
@@ -411,11 +421,33 @@ def build_rules_snapshot(limits: Mapping, security: Mapping | None) -> RulesSnap
         if isinstance(custom_messages_raw, dict)
         else {}
     )
+    zero_reminder_enabled = _as_bool(
+        custom_messages_raw.get("zero_usage_reminder_enabled")
+        if isinstance(custom_messages_raw, dict)
+        else None,
+        True,
+    )
+    zero_reminder_cooldown = max(
+        0,
+        _as_int(
+            custom_messages_raw.get("zero_usage_reminder_cooldown")
+            if isinstance(custom_messages_raw, dict)
+            else None,
+            300,
+        ),
+    )
 
     default_limit = _as_int(limits.get("default_daily_limit"), 20)
     if default_limit < 0:
         warnings.append("default_daily_limit 为负数，已按 0 处理")
         default_limit = 0
+
+    raw_skip = limits.get("skip_patterns")
+    skip_patterns = (
+        ("#", "*")
+        if "skip_patterns" not in limits or raw_skip is None
+        else _as_str_list(raw_skip)
+    )
 
     return RulesSnapshot(
         default_daily_limit=default_limit,
@@ -425,12 +457,14 @@ def build_rules_snapshot(limits: Mapping, security: Mapping | None) -> RulesSnap
         group_limits=MappingProxyType(group_limits),
         group_modes=MappingProxyType(group_modes),
         time_windows=tuple(windows),
-        skip_patterns=_as_str_list(limits.get("skip_patterns")) or ("#", "*"),
+        skip_patterns=skip_patterns,
         clock=clock,
         display=DisplaySettings(
             show_remaining_count=_as_bool(limits.get("show_remaining_count"), True),
             show_progress_bar=_as_bool(limits.get("show_progress_bar"), True),
             usage_tip=str(limits.get("usage_tip", DisplaySettings.usage_tip)),
+            zero_usage_reminder_enabled=zero_reminder_enabled,
+            zero_usage_reminder_cooldown=zero_reminder_cooldown,
         ),
         custom_messages=MappingProxyType(custom_messages),
         security=security_settings,

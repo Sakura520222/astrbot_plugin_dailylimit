@@ -155,7 +155,7 @@ FIELD_SECTION = {
 
 def _write_field(config, key: str, value: Any) -> None:
     section = (
-        config["limits"]
+        config.setdefault("limits", {})
         if FIELD_SECTION[key] == "limits"
         else config.setdefault("security", {})
     )
@@ -244,15 +244,21 @@ class ConfigActions:
     async def dispatch(self, payload: Any, username: str) -> tuple[bool, str]:
         """Validate, apply and audit one action. Never raises."""
         action = ""
+        ok = False
+        safe_username = str(username or "unknown")
         try:
             if not isinstance(payload, dict):
                 raise ActionError("请求体必须是 JSON 对象")
-            action = payload.get("action")
-            if not isinstance(action, str) or action not in self._handlers:
+            raw_action = payload.get("action")
+            if isinstance(raw_action, str):
+                action = raw_action[:64]
+            if not action or action not in self._handlers:
                 raise ActionError("未知操作")
             if not self._plugin.ready:
                 raise ActionError("插件未就绪")
-            ok, message = await self._handlers[action](payload)
+            clean_payload = {k: v for k, v in payload.items() if k != "_username"}
+            clean_payload["_username"] = safe_username
+            ok, message = await self._handlers[action](clean_payload)
             return ok, message
         except ActionError as exc:
             ok, message = False, str(exc)
@@ -260,7 +266,10 @@ class ConfigActions:
             ok, message = False, f"操作失败：{exc}"
         finally:
             await self._audit(
-                action, username, ok, payload if isinstance(payload, dict) else {}
+                action,
+                safe_username,
+                ok,
+                payload if isinstance(payload, dict) else {},
             )
         return ok, message
 
@@ -270,7 +279,7 @@ class ConfigActions:
         safe_detail = {
             key: value
             for key, value in payload.items()
-            if key != "action" and isinstance(key, str)
+            if key not in ("action", "_username") and isinstance(key, str)
         }
         try:
             await self._plugin.store.record_audit(
@@ -310,16 +319,21 @@ class ConfigActions:
 
     def _list_mutator(self, key: str, item: str, add: bool):
         def mutate(config):
-            current = [
-                str(entry).strip()
-                for entry in config["limits"].get(key, [])
-                if str(entry).strip()
-            ]
+            limits = config.setdefault("limits", {})
+            if key not in limits or limits[key] is None:
+                seed = (
+                    list(self._plugin.rules.skip_patterns)
+                    if key == "skip_patterns"
+                    else []
+                )
+            else:
+                seed = limits[key]
+            current = [str(entry).strip() for entry in seed if str(entry).strip()]
             if add and item not in current:
                 current.append(item)
             elif not add and item in current:
                 current.remove(item)
-            config["limits"][key] = current
+            limits[key] = current
 
         return mutate
 
@@ -377,11 +391,12 @@ class ConfigActions:
         def mutate(config):
             from .rules import parse_id_limit_lines, serialize_id_limit_lines
 
+            limits_cfg = config.setdefault("limits", {})
             limits, _ = parse_id_limit_lines(
-                config["limits"].get("user_limits", ""), "用户限制"
+                limits_cfg.get("user_limits", ""), "用户限制"
             )
             limits[user_id] = int(limit)
-            config["limits"]["user_limits"] = serialize_id_limit_lines(limits)
+            limits_cfg["user_limits"] = serialize_id_limit_lines(limits)
 
         return await self._plugin._apply_config_edit(
             mutate, f"✅ 已设置用户 {user_id} 的限额为 {limit} 次"
@@ -393,11 +408,12 @@ class ConfigActions:
         def mutate(config):
             from .rules import parse_id_limit_lines, serialize_id_limit_lines
 
+            limits_cfg = config.setdefault("limits", {})
             limits, _ = parse_id_limit_lines(
-                config["limits"].get("user_limits", ""), "用户限制"
+                limits_cfg.get("user_limits", ""), "用户限制"
             )
             limits.pop(user_id, None)
-            config["limits"]["user_limits"] = serialize_id_limit_lines(limits)
+            limits_cfg["user_limits"] = serialize_id_limit_lines(limits)
 
         return await self._plugin._apply_config_edit(
             mutate, f"✅ 已移除用户 {user_id} 的专属限额"
@@ -412,11 +428,12 @@ class ConfigActions:
         def mutate(config):
             from .rules import parse_id_limit_lines, serialize_id_limit_lines
 
+            limits_cfg = config.setdefault("limits", {})
             limits, _ = parse_id_limit_lines(
-                config["limits"].get("group_limits", ""), "群组限制"
+                limits_cfg.get("group_limits", ""), "群组限制"
             )
             limits[group_id] = int(limit)
-            config["limits"]["group_limits"] = serialize_id_limit_lines(limits)
+            limits_cfg["group_limits"] = serialize_id_limit_lines(limits)
 
         return await self._plugin._apply_config_edit(
             mutate, f"✅ 已设置群组 {group_id} 的限额为 {limit} 次"
@@ -428,11 +445,12 @@ class ConfigActions:
         def mutate(config):
             from .rules import parse_id_limit_lines, serialize_id_limit_lines
 
+            limits_cfg = config.setdefault("limits", {})
             limits, _ = parse_id_limit_lines(
-                config["limits"].get("group_limits", ""), "群组限制"
+                limits_cfg.get("group_limits", ""), "群组限制"
             )
             limits.pop(group_id, None)
-            config["limits"]["group_limits"] = serialize_id_limit_lines(limits)
+            limits_cfg["group_limits"] = serialize_id_limit_lines(limits)
 
         return await self._plugin._apply_config_edit(
             mutate, f"✅ 已移除群组 {group_id} 的专属限额"
@@ -447,11 +465,10 @@ class ConfigActions:
         def mutate(config):
             from .rules import parse_group_mode_lines, serialize_group_mode_lines
 
-            modes, _ = parse_group_mode_lines(
-                config["limits"].get("group_mode_settings", "")
-            )
+            limits_cfg = config.setdefault("limits", {})
+            modes, _ = parse_group_mode_lines(limits_cfg.get("group_mode_settings", ""))
             modes[group_id] = mode
-            config["limits"]["group_mode_settings"] = serialize_group_mode_lines(modes)
+            limits_cfg["group_mode_settings"] = serialize_group_mode_lines(modes)
 
         text = "共享" if mode == "shared" else "独立"
         return await self._plugin._apply_config_edit(
@@ -477,13 +494,12 @@ class ConfigActions:
         def mutate(config):
             from .rules import parse_time_window_lines, serialize_time_window_lines
 
+            limits_cfg = config.setdefault("limits", {})
             windows, _ = parse_time_window_lines(
-                config["limits"].get("time_period_limits", "")
+                limits_cfg.get("time_period_limits", "")
             )
             windows.append(TimeWindow(start_time=start, end_time=end, limit=limit))
-            config["limits"]["time_period_limits"] = serialize_time_window_lines(
-                windows
-            )
+            limits_cfg["time_period_limits"] = serialize_time_window_lines(windows)
 
         return await self._plugin._apply_config_edit(
             mutate, f"✅ 已添加时段 {start}-{end}（{limit} 次）"
@@ -493,6 +509,8 @@ class ConfigActions:
         index = payload.get("index")
         if isinstance(index, bool) or not isinstance(index, int):
             raise ActionError("缺少有效的 index")
+        if not windows:
+            raise ActionError("索引无效：当前没有配置任何时间段")
         if not (1 <= index <= len(windows)):
             raise ActionError(f"索引无效，请使用 1-{len(windows)} 之间的数字")
         return index - 1
@@ -500,20 +518,22 @@ class ConfigActions:
     async def _remove_window(self, payload: dict) -> tuple[bool, str]:
         from .rules import parse_time_window_lines, serialize_time_window_lines
 
-        windows, _ = parse_time_window_lines(
-            self._plugin.config["limits"].get("time_period_limits", "")
-        )
-        position = self._window_index(payload, windows)
-        window = windows.pop(position)
+        removed_label: list[str] = []
 
         def mutate(config):
-            config["limits"]["time_period_limits"] = serialize_time_window_lines(
-                windows
+            limits_cfg = config.setdefault("limits", {})
+            windows, _ = parse_time_window_lines(
+                limits_cfg.get("time_period_limits", "")
             )
+            position = self._window_index(payload, windows)
+            window = windows.pop(position)
+            removed_label.append(f"{window.start_time}-{window.end_time}")
+            limits_cfg["time_period_limits"] = serialize_time_window_lines(windows)
 
-        return await self._plugin._apply_config_edit(
-            mutate, f"✅ 已移除时段 {window.start_time}-{window.end_time}"
-        )
+        ok, message = await self._plugin._apply_config_edit(mutate, "")
+        if not ok:
+            return False, message
+        return True, f"✅ 已移除时段 {removed_label[0]}"
 
     async def _set_window_enabled(self, payload: dict) -> tuple[bool, str]:
         from .rules import parse_time_window_lines, serialize_time_window_lines
@@ -521,24 +541,26 @@ class ConfigActions:
         enabled = payload.get("enabled")
         if not isinstance(enabled, bool):
             raise ActionError("缺少 enabled 布尔值")
-        windows, _ = parse_time_window_lines(
-            self._plugin.config["limits"].get("time_period_limits", "")
-        )
-        position = self._window_index(payload, windows)
-        window = windows[position]
-        windows[position] = TimeWindow(
-            window.start_time, window.end_time, window.limit, enabled
-        )
+        target_label: list[str] = []
 
         def mutate(config):
-            config["limits"]["time_period_limits"] = serialize_time_window_lines(
-                windows
+            limits_cfg = config.setdefault("limits", {})
+            windows, _ = parse_time_window_lines(
+                limits_cfg.get("time_period_limits", "")
             )
+            position = self._window_index(payload, windows)
+            window = windows[position]
+            target_label.append(f"{window.start_time}-{window.end_time}")
+            windows[position] = TimeWindow(
+                window.start_time, window.end_time, window.limit, enabled
+            )
+            limits_cfg["time_period_limits"] = serialize_time_window_lines(windows)
 
         verb = "启用" if enabled else "禁用"
-        return await self._plugin._apply_config_edit(
-            mutate, f"✅ 已{verb}时段 {window.start_time}-{window.end_time}"
-        )
+        ok, message = await self._plugin._apply_config_edit(mutate, "")
+        if not ok:
+            return False, message
+        return True, f"✅ 已{verb}时段 {target_label[0]}"
 
     # ------------------------------------------------------------------
     # presets and quick ops
@@ -562,6 +584,8 @@ class ConfigActions:
     async def _migration_fresh(self, payload: dict) -> tuple[bool, str]:
         from . import migration as migration_mod
 
+        if self._plugin.migration_state == migration_mod.STATE_IMPORTED:
+            raise ActionError("当前已完成历史快照导入，不可覆盖为全新开始状态")
         await migration_mod.confirm_fresh_start(
             self._plugin.store,
             str(payload.get("_username", "page")),

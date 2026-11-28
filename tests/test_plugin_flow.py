@@ -16,6 +16,7 @@ from pathlib import Path
 
 try:
     import aiosqlite  # noqa: F401
+
     HAS_AIOSQLITE = True
 except ImportError:
     HAS_AIOSQLITE = False
@@ -120,6 +121,7 @@ class TestRequestFlow(PluginFlowCase):
     def test_empty_prompt_no_longer_blocks(self):
         """Regression: image/attachment requests with an empty prompt must
         not be treated as invalid input (plan 3.2.1, upstream #55)."""
+
         async def scenario():
             plugin = build_plugin()
             await plugin.initialize()
@@ -189,9 +191,7 @@ class TestGroupModes(PluginFlowCase):
 class TestTimeWindows(PluginFlowCase):
     def test_active_window_uses_window_bucket_and_limit(self):
         async def scenario():
-            plugin = build_plugin(
-                updates={"time_period_limits": "00:00-23:59:2:true"}
-            )
+            plugin = build_plugin(updates={"time_period_limits": "00:00-23:59:2:true"})
             await plugin.initialize()
             await plugin.limit_migration_fresh(admin_event())
             events = []
@@ -201,8 +201,11 @@ class TestTimeWindows(PluginFlowCase):
                 events.append(event)
             window_used = await plugin.store.bucket_used(
                 BucketKey(
-                    cycle_today(), "private",
-                    window_id_for("00:00", "23:59"), "", "20",
+                    cycle_today(),
+                    "private",
+                    window_id_for("00:00", "23:59"),
+                    "",
+                    "20",
                 )
             )
             daily_used = await plugin.store.bucket_used(
@@ -307,10 +310,12 @@ class TestStatusCommand(PluginFlowCase):
     def test_exceeded_cooldown_suppresses_repeat_notices(self):
         async def scenario():
             plugin = build_plugin(
-                updates={"custom_messages": {
-                    "zero_usage_reminder_enabled": True,
-                    "zero_usage_reminder_cooldown": 300,
-                }}
+                updates={
+                    "custom_messages": {
+                        "zero_usage_reminder_enabled": True,
+                        "zero_usage_reminder_cooldown": 300,
+                    }
+                }
             )
             await plugin.initialize()
             await plugin.limit_migration_fresh(admin_event())
@@ -363,6 +368,73 @@ class TestConfigEdits(PluginFlowCase):
         self.assertIn("保存失败", result)
         self.assertIsNone(resolved, "old snapshot must remain active")
 
+    def test_save_failure_rolls_back_in_memory_config(self):
+        def _boom():
+            raise OSError("disk full")
+
+        async def scenario():
+            plugin = build_plugin()
+            await plugin.initialize()
+            original = plugin.config["limits"]["user_limits"]
+            plugin.config.save_config = _boom  # type: ignore[method-assign]
+            event = admin_event()
+            await plugin.limit_set(event, user_id="42", limit=10)
+            after_fail = plugin.config["limits"]["user_limits"]
+            await plugin.terminate()
+            return original, after_fail
+
+        original, after_fail = asyncio.run(scenario())
+        self.assertEqual(after_fail, original, "in-memory config must roll back")
+
+    def test_command_input_validation_and_ready_guards(self):
+        async def scenario():
+            plugin = build_plugin()
+            # Before initialize(): ready is False
+            sec_ev = admin_event()
+            await plugin.limit_security_status(sec_ev)
+            tp_ev = admin_event()
+            await plugin.limit_timeperiod_resetperiod(tp_ev, user_id="20")
+
+            await plugin.initialize()
+            await plugin.limit_migration_fresh(admin_event())
+
+            colon_ev = admin_event()
+            await plugin.limit_set(colon_ev, user_id="bad:id", limit=5)
+
+            zero_tp = admin_event()
+            await plugin.limit_timeperiod_add(
+                zero_tp, start_time="09:00", end_time="12:00", limit=0
+            )
+
+            bad_date = admin_event()
+            await plugin.limit_analytics(bad_date, date_str="2026-99-99")
+
+            multiline = admin_event(
+                text="/limit messages set zero_usage_message 第一行\n第二行"
+            )
+            await plugin.limit_messages(multiline)
+            saved_msg = plugin.rules.custom_messages.get("zero_usage_message")
+
+            await plugin.terminate()
+            return (
+                sec_ev.result,
+                tp_ev.result,
+                colon_ev.result,
+                zero_tp.result,
+                bad_date.result,
+                saved_msg,
+            )
+
+        sec_res, tp_res, colon_res, zero_res, bad_date_res, saved_msg = asyncio.run(
+            scenario()
+        )
+        self.assertIn("尚未就绪", sec_res)
+        self.assertIn("尚未就绪", tp_res)
+        self.assertIn("冒号", colon_res)
+        self.assertIn("大于0", zero_res)
+        self.assertIn("YYYY-MM-DD", bad_date_res)
+        self.assertEqual(saved_msg, "第一行\n第二行")
+
     def test_timeperiod_add_and_list(self):
         async def scenario():
             plugin = build_plugin()
@@ -385,9 +457,7 @@ class TestConfigEdits(PluginFlowCase):
 
     def test_timeperiod_resetperiod_clears_windows_only(self):
         async def scenario():
-            plugin = build_plugin(
-                updates={"time_period_limits": "00:00-23:59:50:true"}
-            )
+            plugin = build_plugin(updates={"time_period_limits": "00:00-23:59:50:true"})
             await plugin.initialize()
             await plugin.limit_migration_fresh(admin_event())
             await plugin.on_llm_request(FakeEvent(user="20"), ProviderRequest("hi"))
@@ -513,6 +583,90 @@ class TestStorageFailure(PluginFlowCase):
         self.assertTrue(event.stopped, "storage failure must deny the request")
         self.assertTrue(any("未记账" in t for t in event.sent))
 
+    def test_block_check_storage_failure_fails_closed(self):
+        async def boom(*args, **kwargs):
+            raise StorageError("db unavailable")
+
+        async def scenario():
+            plugin = build_plugin()
+            await plugin.initialize()
+            await plugin.limit_migration_fresh(admin_event())
+            plugin.guard._store.get_block = boom  # type: ignore[method-assign]
+            event = FakeEvent(user="20")
+            await plugin.on_llm_request(event, ProviderRequest("hi"))
+            await plugin.terminate()
+            return event
+
+        event = asyncio.run(scenario())
+        self.assertTrue(event.stopped, "block lookup failure must fail closed")
+        self.assertTrue(any("暂不可用" in t for t in event.sent))
+
+    def test_exempt_user_in_shared_group_renders_schema_template(self):
+        async def scenario():
+            plugin = build_plugin(
+                updates={
+                    "custom_messages": {
+                        "limit_status_group_shared_message": (
+                            "SHARED-{limit_type}:{usage}/{limit}"
+                        )
+                    }
+                }
+            )
+            await plugin.initialize()
+            await plugin.limit_migration_fresh(admin_event())
+            ev = FakeEvent(user="99", group_id="100")
+            await plugin.limit_status(ev)
+            await plugin.terminate()
+            return ev.result
+
+        result = asyncio.run(scenario())
+        self.assertIn("SHARED-群组专属限制:0/2", result)
+
+    def test_cycle_list_and_bucket_rows_with_windows_and_priority(self):
+        async def scenario():
+            plugin = build_plugin(
+                updates={
+                    "daily_reset_time": "06:00",
+                    "time_period_limits": "00:00-23:59:7:true",
+                    "stats_retention_days": 180,
+                }
+            )
+            await plugin.initialize()
+            await plugin.limit_migration_fresh(admin_event())
+            now = datetime.datetime(2026, 4, 17, 3, 0)
+            cycles_7 = plugin.stats.cycle_list(7, now)
+            cycles_180 = plugin.stats.cycle_list(180, now, max_days=365)
+            # Admit one window bucket and one priority individual bucket
+            wid = window_id_for("00:00", "23:59")
+            await plugin.store.admit(
+                BucketKey("2026-04-16", "private", wid, "", "20"),
+                7,
+                "2026-04-16",
+                "2026-04-17-03",
+                "20",
+                None,
+            )
+            await plugin.store.admit(
+                BucketKey("2026-04-16", "individual", "", "200", "12"),
+                3,
+                "2026-04-16",
+                "2026-04-17-03",
+                "12",
+                "200",
+            )
+            rows = await plugin.stats.bucket_rows("2026-04-16")
+            await plugin.terminate()
+            return cycles_7, cycles_180, rows
+
+        cycles_7, cycles_180, rows = asyncio.run(scenario())
+        self.assertEqual(cycles_7[-1], "2026-04-16")
+        self.assertEqual(len(cycles_180), 180)
+        by_user = {r["user_id"]: r for r in rows}
+        self.assertEqual(by_user["20"]["limit"], 7)
+        self.assertEqual(by_user["20"]["limit_source"], "时间段限制")
+        self.assertEqual(by_user["12"]["limit"], 3)
+        self.assertEqual(by_user["12"]["limit_source"], "优先用户限制")
+
 
 class TestPageApi(PluginFlowCase):
     def test_overview_users_trends_settings_endpoints(self):
@@ -545,9 +699,12 @@ class TestPageApi(PluginFlowCase):
             plugin = build_plugin()
             await plugin.initialize()
             await plugin.limit_migration_fresh(admin_event())
-            fake_request.query = type(fake_request.query)({
-                "page": "0", "page_size": "99999",
-            })
+            fake_request.query = type(fake_request.query)(
+                {
+                    "page": "0",
+                    "page_size": "99999",
+                }
+            )
             response = await plugin.handle_page_request("users")
             await plugin.terminate()
             return response.data

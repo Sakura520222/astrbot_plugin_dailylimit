@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 try:
     import aiosqlite  # noqa: F401
+
     HAS_AIOSQLITE = True
 except ImportError:
     HAS_AIOSQLITE = False
@@ -31,14 +32,31 @@ def sample_payload(**overrides):
         "cycle_hint": "2026-01-10",
         "history_sources": {"2026-01-09": "usage_record"},
         "quota": [
-            {"cycle": "2026-01-10", "scope": "private", "window_id": "",
-             "group_id": "", "user_id": "20", "used": 3},
-            {"cycle": "2026-01-10", "scope": "shared", "window_id": "",
-             "group_id": "100", "user_id": "", "used": 5},
+            {
+                "cycle": "2026-01-10",
+                "scope": "private",
+                "window_id": "",
+                "group_id": "",
+                "user_id": "20",
+                "used": 3,
+            },
+            {
+                "cycle": "2026-01-10",
+                "scope": "shared",
+                "window_id": "",
+                "group_id": "100",
+                "user_id": "",
+                "used": 5,
+            },
         ],
         "usage_daily": [
-            {"cycle": "2026-01-09", "scope": "private", "group_id": "",
-             "user_id": "20", "count": 4},
+            {
+                "cycle": "2026-01-09",
+                "scope": "private",
+                "group_id": "",
+                "user_id": "20",
+                "count": 4,
+            },
         ],
         "usage_hourly": [
             {"hour": "2026-01-09-12", "count": 3},
@@ -118,13 +136,26 @@ class TestVerifySnapshot(unittest.TestCase):
             migration_mod.verify_snapshot(payload)
 
     def test_blockers_reported(self):
-        payload = sample_payload(issues=[
-            {"severity": "blocker", "key": "astrbot:time_period_limit:...",
-             "reason": "旧时段索引无法映射"},
-            {"severity": "warning", "reason": "小问题"},
-        ])
+        payload = sample_payload(
+            issues=[
+                {
+                    "severity": "blocker",
+                    "key": "astrbot:time_period_limit:...",
+                    "reason": "旧时段索引无法映射",
+                },
+                {"severity": "warning", "reason": "小问题"},
+            ]
+        )
         data = migration_mod.verify_snapshot(payload)
         self.assertTrue(data.has_blockers)
+
+    def test_invalid_calendar_date_and_hour_rejected(self):
+        bad_date = sample_payload(cycle_hint="2026-99-99")
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(bad_date)
+        bad_hour = sample_payload(usage_hourly=[{"hour": "2026-01-09-25", "count": 1}])
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(bad_hour)
 
 
 @unittest.skipUnless(HAS_AIOSQLITE, "aiosqlite is required for migration tests")
@@ -153,8 +184,8 @@ class TestImport(unittest.TestCase):
             )
             return counts, duplicated, replay_counts, replay_duplicated, state, used
 
-        counts, duplicated, replay_counts, replay_duplicated, state, used = (
-            asyncio.run(scenario())
+        counts, duplicated, replay_counts, replay_duplicated, state, used = asyncio.run(
+            scenario()
         )
         self.assertFalse(duplicated)
         self.assertEqual(counts.quota_buckets, 2)
@@ -165,9 +196,11 @@ class TestImport(unittest.TestCase):
 
     def test_blocker_snapshot_refused(self):
         async def scenario():
-            payload = sample_payload(issues=[
-                {"severity": "blocker", "reason": "旧时段索引无法映射"},
-            ])
+            payload = sample_payload(
+                issues=[
+                    {"severity": "blocker", "reason": "旧时段索引无法映射"},
+                ]
+            )
             payload["digest"] = migration_mod.compute_digest(payload)
             data = migration_mod.verify_snapshot(payload)
             await migration_mod.import_snapshot(self.store, data, "now")
@@ -221,6 +254,52 @@ class TestExportScan(unittest.TestCase):
                 if expected_blocker:
                     self.assertEqual(issues[0]["severity"], "blocker")
                     self.assertEqual(issues[0]["key"], pattern)
+
+    def test_scan_windows_maps_shared_group_none_and_rejects_negative(self):
+        redis = Mock()
+        shared_key = b"astrbot:time_period_limit:2026-01-10:v2_abc:100:None"
+        indiv_key = b"astrbot:time_period_limit:2026-01-10:v2_abc:200:42"
+        priv_key = b"astrbot:time_period_limit:2026-01-10:v2_abc:private_chat:77"
+        neg_key = b"astrbot:time_period_limit:2026-01-10:v2_abc:private_chat:88"
+        bad_shared = b"astrbot:time_period_limit:2026-01-10:v2_abc:private_chat:None"
+        redis.scan.return_value = (
+            0,
+            [shared_key, indiv_key, priv_key, neg_key, bad_shared],
+        )
+        values = {
+            shared_key: b"3",
+            indiv_key: b"2",
+            priv_key: b"1",
+            neg_key: b"-4",
+            bad_shared: b"1",
+        }
+        redis.get.side_effect = values.get
+        rows, issues = [], []
+        export_snapshot.scan_windows(
+            redis,
+            "astrbot:time_period_limit:2026-01-10:*",
+            "2026-01-10",
+            {},
+            {},
+            rows,
+            issues,
+        )
+        by_scope = {row["scope"]: row for row in rows}
+        self.assertEqual(
+            by_scope["shared"],
+            {
+                "cycle": "2026-01-10",
+                "scope": "shared",
+                "window_id": "v2_abc",
+                "group_id": "100",
+                "user_id": "",
+                "used": 3,
+            },
+        )
+        self.assertEqual(by_scope["individual"]["user_id"], "42")
+        self.assertEqual(by_scope["private"]["user_id"], "77")
+        self.assertEqual(len(issues), 2)
+        self.assertTrue(all(i["severity"] == "blocker" for i in issues))
 
 
 if __name__ == "__main__":

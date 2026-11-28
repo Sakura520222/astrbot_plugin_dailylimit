@@ -7,7 +7,7 @@ snapshot — no I/O, no clocks. Templates come from the config's
 
 from __future__ import annotations
 
-from .quota import StatusView
+from .quota import Decision, StatusView, limit_source_text
 from .rules import DisplaySettings, RulesSnapshot
 
 
@@ -16,7 +16,7 @@ def generate_progress_bar(usage: int, limit: int, bar_length: int = 10) -> str:
     if limit <= 0:
         return ""
     percentage = (usage / limit) * 100
-    filled_length = int(bar_length * usage // limit)
+    filled_length = min(bar_length, max(0, int(bar_length * usage // limit)))
     bar = "█" * filled_length + "░" * (bar_length - filled_length)
     return f"[{bar}] {percentage:.1f}%"
 
@@ -52,14 +52,15 @@ def _render_template(
 
 def build_exceeded_message(
     rules: RulesSnapshot,
-    view: StatusView,
+    view: StatusView | Decision,
     user_name: str,
 ) -> str:
     """Message sent when a request is denied for an exhausted bucket."""
     usage = view.usage
     limit = view.limit if view.limit is not None else 0
     group_name = f"群组({view.group_id})" if view.group_id else "群组"
-    if view.group_id and view.group_mode == "shared":
+    in_shared = view.in_shared_group
+    if view.group_id and in_shared:
         key = "zero_usage_group_shared_message"
         default = (
             "本群组AI访问次数已达上限（{usage}/{limit}），"
@@ -127,6 +128,7 @@ def build_status_message(rules: RulesSnapshot, view: StatusView) -> str:
                 )
                 + f"\n\n💡 使用提示：{display.usage_tip}"
                 + f"\n🔄 每日重置时间：{clock_text}",
+                limit_type=limit_source_text(shared_source),
                 usage=shared_usage,
                 limit=shared_limit,
                 remaining=shared_remaining,
