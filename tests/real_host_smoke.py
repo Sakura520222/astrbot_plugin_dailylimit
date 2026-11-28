@@ -19,7 +19,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = "data.plugins.astrbot_plugin_dailylimit.main"
 
 
 def main() -> int:
@@ -85,10 +84,24 @@ def main() -> int:
         config_path.unlink(missing_ok=True)
     print("config schema OK")
 
-    # 3) real import: decorators execute against host registration
+    # 3) real import: decorators execute against host registration.
+    # The host imports plugins as ``data.plugins.<name>.main``; in CI the
+    # plugin checkout is not under the host tree, so register a namespace
+    # shim that maps that module path onto this repo (locally the real
+    # layout exists and the shim simply shadows it identically).
     import importlib
+    import types
 
-    module = importlib.import_module(MODULE_PATH)
+    plugin_pkg = "data.plugins.astrbot_plugin_dailylimit"
+    for parent in ("data", "data.plugins"):
+        if parent not in sys.modules:
+            stub = types.ModuleType(parent)
+            stub.__path__ = []
+            sys.modules[parent] = stub
+    shim = types.ModuleType(plugin_pkg)
+    shim.__path__ = [str(repo_root)]
+    sys.modules[plugin_pkg] = shim
+    module = importlib.import_module(plugin_pkg + ".main")
     print(f"import OK: {module.DailyLimitPlugin.__module__}")
 
     # 4) every limit subcommand carries a real ADMIN permission filter
