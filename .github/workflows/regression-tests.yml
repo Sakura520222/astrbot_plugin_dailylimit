@@ -26,22 +26,20 @@ jobs:
       - run: python -m unittest discover -s tests -v
 
   astrbot-integration:
-    name: PyaBot ${{ matrix.astrbot.version }} integration
+    name: AstrBot ${{ matrix.astrbot.version }} integration
     runs-on: ubuntu-latest
     strategy:
       matrix:
         astrbot:
-          # 原生插件页契约（metadata views / plugin_page / bridge）自
-          # PyaBot v4.30.0-beta.1 起提供；上游 AstrBotDevs 发行版尚无该契约。
-          - version: '4.30.0-beta.1'
-            ref: v4.30.0-beta.1
+          - version: '4.27.5'
+            ref: v4.27.5
           - version: '4.30.0-beta.2'
             ref: v4.30.0-beta.2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: Sakura520222/PyaBot
+          repository: AstrBotDevs/AstrBot
           ref: ${{ matrix.astrbot.ref }}
           path: .test-astrbot
           persist-credentials: false

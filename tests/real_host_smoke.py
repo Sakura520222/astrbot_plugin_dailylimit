@@ -46,17 +46,31 @@ def main() -> int:
 
     import astrbot  # noqa: F401 - proves the host package resolves
 
-    # 1) metadata + ViewSpec validation through the host's own loader
+    # 1) metadata validation through the host's own loader
     from astrbot.core.star.star_manager import PluginManager
 
     metadata = PluginManager._load_plugin_metadata(str(repo_root))
     assert metadata is not None, "metadata.yaml failed to load"
     assert metadata.name == "daily_limit", metadata.name
-    assert metadata.views and metadata.views[0].name == "dashboard", metadata.views
-    entry = metadata.views[0].entry
-    assert (Path(repo_root) / entry).is_file(), f"view entry missing: {entry}"
-    print(f"metadata OK: {metadata.name} {metadata.version} "
-          f"({metadata.astrbot_version}); view entry {entry}")
+
+    # The plugin page is served via the host's views/ auto-discovery on all
+    # supported hosts; the metadata `views` declaration is an optional
+    # enhancement that older hosts (e.g. 4.27.x) simply do not parse. Verify
+    # the declaration only when the host supports it.
+    entry = Path(repo_root) / "views" / "dashboard" / "index.html"
+    assert entry.is_file(), f"view entry missing: {entry}"
+    views = getattr(metadata, "views", None)
+    if views:
+        assert views[0].name == "dashboard", metadata.views
+        declared_entry = Path(repo_root) / views[0].entry
+        assert declared_entry.is_file(), f"declared entry missing: {declared_entry}"
+        print(f"metadata OK: {metadata.name} {metadata.version} "
+              f"({metadata.astrbot_version}); views declaration parsed: "
+              f"{views[0].name}/{views[0].target}")
+    else:
+        print(f"metadata OK: {metadata.name} {metadata.version} "
+              f"({metadata.astrbot_version}); no views declaration parsing on "
+              f"this host — page resolves via views/ auto-discovery")
 
     # 2) config schema acceptance (types and structure)
     from astrbot.core.config.astrbot_config import AstrBotConfig

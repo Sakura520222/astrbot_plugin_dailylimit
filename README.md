@@ -6,7 +6,7 @@
 
 - 作者：left666（原作者）/ 车厘子小樱 Sakura520222（维护）
 - 仓库：<https://github.com/Sakura520222/astrbot_plugin_dailyLimit>
-- 宿主要求：**PyaBot `>=4.30.0-beta.1,<5`**（原生插件页契约自该版本提供；上游 AstrBotDevs 发行版暂不支持插件页），Python 3.10+（宿主自带 aiosqlite）
+- 宿主要求：AstrBot / PyaBot `>=4.27.0,<5`，Python 3.10+（宿主自带 aiosqlite）
 
 ---
 
