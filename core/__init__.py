@@ -1,41 +1,24 @@
+"""DailyLimit 3.0 core package.
+
+Responsibility split (one module per concern, no forwarding layers):
+
+- ``cycles``: reset-period clock (cycle date, next reset, boundaries).
+- ``rules``: parse/serialize the historical multi-line rule text formats and
+  publish an immutable :class:`RulesSnapshot` used by every reader.
+- ``storage``: SQLite persistence (aiosqlite) for quota buckets, usage
+  summaries, identities, blocks and the migration ledger.
+- ``quota``: one-request admit decision (scope + limit resolution + atomic
+  reservation).
+- ``security``: bounded-memory abuse detection with persisted blocks.
+- ``notify``: admin notifications through explicitly configured UMOs.
+- ``render``: chat message templates (status / exceeded / reminders).
+- ``stats``: the single query layer consumed by both chat commands and the
+  plugin Page.
+- ``migration``: neutral snapshot import (from the transitional Redis export
+  tool) with a write-once ledger.
+- ``page``: plugin Page Web API handlers and the instance-agnostic
+  dispatcher.
+
+User-visible strings (chat replies, Page copy) stay Chinese per project
+convention; code comments and log messages are English.
 """
-核心模块
-
-包含插件的核心功能模块，按功能拆分以提供更好的可维护性。
-"""
-
-from .config_loader import ConfigLoader
-from .config_manager import ConfigManager
-from .help_manager import HelpManager
-from .limiter import Limiter
-from .logger import Logger
-from .message_builder import MessageBuilder
-from .messages_handler import MessagesHandler
-from .redis_client import RedisClient
-from .redis_keys import RedisKeys
-from .security import Security
-from .security_handler import SecurityHandler
-from .stats_analyzer import StatsAnalyzer
-from .time_period_manager import TimePeriodManager
-from .usage_tracker import UsageTracker
-from .version_checker import VersionChecker
-from .web_manager import WebManager
-
-__all__ = [
-    "Logger",
-    "RedisClient",
-    "ConfigManager",
-    "ConfigLoader",
-    "Limiter",
-    "Security",
-    "UsageTracker",
-    "MessageBuilder",
-    "VersionChecker",
-    "HelpManager",
-    "StatsAnalyzer",
-    "TimePeriodManager",
-    "WebManager",
-    "RedisKeys",
-    "SecurityHandler",
-    "MessagesHandler",
-]

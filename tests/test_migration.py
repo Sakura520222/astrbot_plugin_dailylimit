@@ -1,0 +1,201 @@
+"""Migration snapshot verification and import contract tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    import aiosqlite  # noqa: F401
+    HAS_AIOSQLITE = True
+except ImportError:
+    HAS_AIOSQLITE = False
+
+from core import migration as migration_mod
+from core.storage import BucketKey, StorageError, Store
+
+
+def sample_payload(**overrides):
+    payload = {
+        "format": "daily_limit_snapshot",
+        "version": 1,
+        "snapshot_id": "exp-test0001",
+        "created_at": "2026-01-10T12:00:00",
+        "source": {"kind": "redis_export", "host_hint": "127.0.0.1:6379/db0"},
+        "cycle_hint": "2026-01-10",
+        "history_sources": {"2026-01-09": "usage_record"},
+        "quota": [
+            {"cycle": "2026-01-10", "scope": "private", "window_id": "",
+             "group_id": "", "user_id": "20", "used": 3},
+            {"cycle": "2026-01-10", "scope": "shared", "window_id": "",
+             "group_id": "100", "user_id": "", "used": 5},
+        ],
+        "usage_daily": [
+            {"cycle": "2026-01-09", "scope": "private", "group_id": "",
+             "user_id": "20", "count": 4},
+        ],
+        "usage_hourly": [
+            {"hour": "2026-01-09-12", "count": 3},
+        ],
+        "identities": [
+            {"day": "2026-01-09", "kind": "user", "identity": "20"},
+            {"day": "2026-01-09", "kind": "group", "identity": "100"},
+        ],
+        "issues": [],
+    }
+    payload.update(overrides)
+    payload.pop("digest", None)
+    payload["digest"] = migration_mod.compute_digest(payload)
+    return payload
+
+
+@unittest.skipUnless(HAS_AIOSQLITE, "aiosqlite is required for migration tests")
+class TestVerifySnapshot(unittest.TestCase):
+    def test_valid_snapshot_verifies(self):
+        data = migration_mod.verify_snapshot(sample_payload())
+        self.assertEqual(data.snapshot_id, "exp-test0001")
+        self.assertEqual(len(data.quota), 2)
+        self.assertFalse(data.has_blockers)
+        self.assertEqual(data.affected_cycles, {"2026-01-10"})
+
+    def test_wrong_format_rejected(self):
+        payload = sample_payload()
+        payload["format"] = "something_else"
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(payload)
+
+    def test_tampered_digest_rejected(self):
+        payload = sample_payload()
+        payload["quota"][0]["used"] = 99  # digest now stale
+        with self.assertRaises(migration_mod.SnapshotError) as ctx:
+            migration_mod.verify_snapshot(payload)
+        self.assertIn("摘要", str(ctx.exception))
+
+    def test_bad_scope_rejected(self):
+        payload = sample_payload()
+        payload["quota"][0]["scope"] = "weird"
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(payload)
+
+    def test_shared_bucket_without_group_rejected(self):
+        payload = sample_payload()
+        payload["quota"][1]["group_id"] = ""
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(payload)
+
+    def test_private_bucket_with_group_rejected(self):
+        payload = sample_payload()
+        payload["quota"][0]["group_id"] = "100"
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(payload)
+
+    def test_negative_used_rejected(self):
+        payload = sample_payload()
+        payload["quota"][0]["used"] = -1
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(payload)
+
+    def test_legacy_scope_allowed_for_usage_rows_only(self):
+        payload = sample_payload()
+        payload["usage_daily"][0]["scope"] = "legacy"
+        payload["digest"] = migration_mod.compute_digest(payload)
+        data = migration_mod.verify_snapshot(payload)
+        self.assertEqual(data.usage_daily[0]["scope"], "legacy")
+        payload["quota"][0]["scope"] = "legacy"
+        with self.assertRaises(migration_mod.SnapshotError):
+            migration_mod.verify_snapshot(payload)
+
+    def test_blockers_reported(self):
+        payload = sample_payload(issues=[
+            {"severity": "blocker", "key": "astrbot:time_period_limit:...",
+             "reason": "旧时段索引无法映射"},
+            {"severity": "warning", "reason": "小问题"},
+        ])
+        data = migration_mod.verify_snapshot(payload)
+        self.assertTrue(data.has_blockers)
+
+
+@unittest.skipUnless(HAS_AIOSQLITE, "aiosqlite is required for migration tests")
+class TestImport(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="dl_migration_"))
+        self.store = Store(self.root / "dailylimit.sqlite3")
+        asyncio.run(self.store.open())
+
+    def tearDown(self):
+        asyncio.run(self.store.close())
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_import_then_idempotent_replay(self):
+        async def scenario():
+            data = migration_mod.verify_snapshot(sample_payload())
+            counts, duplicated = await migration_mod.import_snapshot(
+                self.store, data, "2026-01-10T12:01:00"
+            )
+            replay_counts, replay_duplicated = await migration_mod.import_snapshot(
+                self.store, data, "2026-01-10T12:02:00"
+            )
+            state = await migration_mod.migration_state(self.store)
+            used = await self.store.bucket_used(
+                BucketKey("2026-01-10", "private", "", "", "20")
+            )
+            return counts, duplicated, replay_counts, replay_duplicated, state, used
+
+        counts, duplicated, replay_counts, replay_duplicated, state, used = (
+            asyncio.run(scenario())
+        )
+        self.assertFalse(duplicated)
+        self.assertEqual(counts.quota_buckets, 2)
+        self.assertTrue(replay_duplicated, "same snapshot replay must be a no-op")
+        self.assertEqual(replay_counts, counts)
+        self.assertEqual(state, migration_mod.STATE_IMPORTED)
+        self.assertEqual(used, 3)
+
+    def test_blocker_snapshot_refused(self):
+        async def scenario():
+            payload = sample_payload(issues=[
+                {"severity": "blocker", "reason": "旧时段索引无法映射"},
+            ])
+            payload["digest"] = migration_mod.compute_digest(payload)
+            data = migration_mod.verify_snapshot(payload)
+            await migration_mod.import_snapshot(self.store, data, "now")
+            return None
+
+        with self.assertRaises(migration_mod.SnapshotError):
+            asyncio.run(scenario())
+
+    def test_conflicting_baseline_refused(self):
+        async def scenario():
+            first = migration_mod.verify_snapshot(sample_payload())
+            await migration_mod.import_snapshot(self.store, first, "now")
+            second_payload = sample_payload(snapshot_id="exp-test0002")
+            second_payload["quota"][0]["used"] = 4
+            second_payload["digest"] = migration_mod.compute_digest(second_payload)
+            second = migration_mod.verify_snapshot(second_payload)
+            await migration_mod.import_snapshot(self.store, second, "now")
+            return None
+
+        with self.assertRaises(migration_mod.SnapshotError) as ctx:
+            asyncio.run(scenario())
+        self.assertIn("基线", str(ctx.exception))
+
+    def test_fresh_start_records_operator(self):
+        async def scenario():
+            await migration_mod.confirm_fresh_start(
+                self.store, "admin42", "2026-01-10T12:00:00"
+            )
+            state = await migration_mod.migration_state(self.store)
+            record = await self.store.get_meta("migration_fresh_confirmed")
+            return state, json.loads(record)
+
+        state, record = asyncio.run(scenario())
+        self.assertEqual(state, migration_mod.STATE_FRESH)
+        self.assertEqual(record["operator"], "admin42")
+
+
+if __name__ == "__main__":
+    unittest.main()

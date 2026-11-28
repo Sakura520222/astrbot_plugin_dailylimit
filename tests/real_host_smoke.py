@@ -1,0 +1,111 @@
+"""Real-host smoke check: import the plugin through actual AstrBot sources.
+
+Run against a real ``astrbot`` package (CI checks out upstream AstrBot and
+points ``ASTRBOT_SOURCE`` at it). This validates the surface the fake
+package cannot: real decorator mechanics, metadata/ViewSpec validation,
+the config schema loader and the host registration registry.
+
+Usage:
+    python tests/real_host_smoke.py [repo_root]
+
+Exit code 0 means the plugin loads under the real host contract.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = "data.plugins.astrbot_plugin_dailylimit.main"
+
+
+def main() -> int:
+    repo_root = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT
+    astrbot_source = os.environ.get("ASTRBOT_SOURCE")
+    if astrbot_source:
+        sys.path.insert(0, astrbot_source)
+    else:
+        # Walk up from the plugin dir looking for the host repo (the plugin
+        # usually lives at <host>/data/plugins/<name>).
+        host_root = next(
+            (
+                parent
+                for parent in (repo_root, *repo_root.parents)
+                if (parent / "astrbot").is_dir()
+            ),
+            None,
+        )
+        if host_root is None:
+            print("No astrbot sources found (set ASTRBOT_SOURCE or run inside "
+                  "the host repo); skipping real-host smoke.")
+            return 0
+        sys.path.insert(0, str(host_root))
+
+    import astrbot  # noqa: F401 - proves the host package resolves
+
+    # 1) metadata + ViewSpec validation through the host's own loader
+    from astrbot.core.star.star_manager import PluginManager
+
+    metadata = PluginManager._load_plugin_metadata(str(repo_root))
+    assert metadata is not None, "metadata.yaml failed to load"
+    assert metadata.name == "daily_limit", metadata.name
+    assert metadata.views and metadata.views[0].name == "dashboard", metadata.views
+    entry = metadata.views[0].entry
+    assert (Path(repo_root) / entry).is_file(), f"view entry missing: {entry}"
+    print(f"metadata OK: {metadata.name} {metadata.version} "
+          f"({metadata.astrbot_version}); view entry {entry}")
+
+    # 2) config schema acceptance (types and structure)
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+
+    schema = json.loads(
+        (repo_root / "_conf_schema.json").read_text(encoding="utf-8")
+    )
+    config_path = repo_root / ".smoke_config_tmp.json"
+    try:
+        AstrBotConfig(config_path=str(config_path), schema=schema)
+    finally:
+        config_path.unlink(missing_ok=True)
+    print("config schema OK")
+
+    # 3) real import: decorators execute against host registration
+    import importlib
+
+    module = importlib.import_module(MODULE_PATH)
+    print(f"import OK: {module.DailyLimitPlugin.__module__}")
+
+    # 4) every limit subcommand carries a real ADMIN permission filter
+    from astrbot.core.star.filter.permission import (
+        PermissionType,
+        PermissionTypeFilter,
+    )
+    from astrbot.core.star.star_handler import star_handlers_registry
+
+    handlers = star_handlers_registry.get_handlers_by_module_name(module.__name__)
+    assert handlers, "no handlers registered with the real host"
+    missing_admin = []
+    for handler in handlers:
+        name = handler.handler_full_name
+        if not name.startswith("limit_") and not name.startswith("limit."):
+            continue
+        is_group_method = handler.handler_name.endswith("_group")
+        if is_group_method or "command_group" in name:
+            continue
+        has_admin = any(
+            isinstance(f, PermissionTypeFilter)
+            and f.permission_type == PermissionType.ADMIN
+            for f in handler.event_filters
+        )
+        if not has_admin:
+            missing_admin.append(name)
+    assert not missing_admin, f"subcommands missing ADMIN: {missing_admin}"
+    print(f"registration OK: {len(handlers)} handlers, "
+          "all limit subcommands ADMIN-filtered")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,310 +1,188 @@
-"""
-安全/滥用检测模块
+"""Anti-abuse detection with bounded memory and persisted blocks.
 
-负责检测和处理用户滥用行为，包括：
-- 快速请求检测
-- 连续请求检测
-- 用户限制管理
-- 异常行为记录
+Semantics (refactor plan 3.2.5):
+
+- Short-window detection state (rapid/consecutive request timestamps) is
+  bounded in-memory state; it does not survive a restart and that is
+  documented behaviour, not a bug.
+- *Effective blocks* are persisted with an expiry timestamp, so a block
+  survives reloads. Disabling anti-abuse stops **new** blocks; blocks that
+  already exist keep denying until they expire or an admin removes them.
+- Detection internals failing must not block users: detection errors
+  degrade to "no abuse detected", while persisted-block enforcement stays
+  independent of the detector.
 """
+
+from __future__ import annotations
 
 import time
+from collections import deque
+from dataclasses import dataclass
+
+from .rules import SecuritySettings
+from .storage import Store
+
+_MAX_TRACKED_USERS = 4096
+_MAX_TIMESTAMPS_PER_USER = 256
 
 
-class Security:
-    """安全/滥用检测类"""
+@dataclass(frozen=True)
+class BlockInfo:
+    """One effective block."""
 
-    def __init__(self, plugin):
-        """
-        初始化安全模块
+    user_id: str
+    block_until: float
+    reason: str
+    duration: float
 
-        Args:
-            plugin: 插件实例
-        """
-        self.plugin = plugin
-        self.logger = plugin.logger
 
-        # 异常行为记录
-        self.abuse_records = {}  # {"user_id": [timestamp1, timestamp2, ...]}
-        self.blocked_users = {}  # {"user_id": {"block_until": timestamp, "reason": str}}
-        self.abuse_stats = {}  # {"user_id": {"last_request_time": timestamp, "consecutive_count": int, "rapid_count": int}}
+@dataclass(frozen=True)
+class AbuseVerdict:
+    """Outcome of one detection pass."""
 
-        # 通知相关
-        self.notified_users = {}  # {"user_id": timestamp}
-        self.notified_admins = {}  # {"admin_id": timestamp}
+    is_abuse: bool
+    reason: str = "正常使用"
+    abuse_type: str = ""
+    count: int = 0
 
-    def load_security_config(self):
-        """通过统一配置入口重载；检测和命令直接使用相同运行配置。"""
-        self.plugin._load_security_config()
 
-    # ConfigLoader publishes these values on the plugin. Read them directly so
-    # startup, reload and security commands cannot leave stale detector copies.
-    @property
-    def anti_abuse_enabled(self):
-        return self.plugin.anti_abuse_enabled
+class _UserState:
+    __slots__ = (
+        "timestamps",
+        "consecutive_count",
+        "last_request_time",
+        "total_abuse_count",
+        "last_abuse_time",
+    )
 
-    @property
-    def rapid_request_threshold(self):
-        return self.plugin.rapid_request_threshold
+    def __init__(self) -> None:
+        self.timestamps: deque[float] = deque()
+        self.consecutive_count = 0
+        self.last_request_time = 0.0
+        self.total_abuse_count = 0
+        self.last_abuse_time = 0.0
 
-    @property
-    def rapid_request_window(self):
-        return self.plugin.rapid_request_window
 
-    @property
-    def consecutive_request_threshold(self):
-        return self.plugin.consecutive_request_threshold
+class AbuseGuard:
+    """Detection plus persisted block enforcement."""
 
-    @property
-    def consecutive_request_window(self):
-        return self.plugin.consecutive_request_window
+    def __init__(self, store: Store) -> None:
+        self._store = store
+        self._states: dict[str, _UserState] = {}
 
-    @property
-    def auto_block_duration(self):
-        return self.plugin.auto_block_duration
+    # ------------------------------------------------------------------
+    # persisted block enforcement
+    # ------------------------------------------------------------------
 
-    def detect_abuse_behavior(self, user_id, timestamp=None):
-        """检测异常使用行为
-
-        这是异常检测的主入口函数，负责协调整个检测流程。
-
-        参数:
-            user_id: 用户ID（字符串或数字）
-            timestamp: 当前时间戳（可选，默认使用当前时间）
-
-        返回:
-            dict: 检测结果，包含以下字段：
-                - is_abuse (bool): 是否检测到异常行为
-                - reason (str): 检测结果描述
-                - type (str, 可选): 异常类型（如"rapid_request", "consecutive_request"）
-                - count (int, 可选): 异常请求次数
-                - block_until (float, 可选): 限制结束时间戳
-                - original_reason (str, 可选): 原始限制原因
-        """
-        if not self.anti_abuse_enabled:
-            return {"is_abuse": False, "reason": "防刷机制未启用"}
-
-        try:
-            return self._execute_abuse_detection_pipeline(user_id, timestamp)
-        except Exception as e:
-            self.logger.log_error("检测异常使用行为失败: {}", str(e))
-            return {"is_abuse": False, "reason": "检测失败"}
-
-    def _execute_abuse_detection_pipeline(self, user_id, timestamp):
-        """执行异常检测流水线"""
-        user_id = str(user_id)
-        current_time = timestamp or time.time()
-
-        try:
-            # 执行异常检测流程
-            return self._run_abuse_detection_flow(user_id, current_time)
-        except Exception as e:
-            self.logger.log_error("异常检测流水线执行失败 - 用户 {}: {}", user_id, str(e))
-            return {"is_abuse": False, "reason": "检测过程异常，允许使用"}
-
-    def _run_abuse_detection_flow(self, user_id, current_time):
-        """执行异常检测流程"""
-        # 步骤1: 清理过期通知记录
-        self._cleanup_expired_notifications(current_time)
-
-        # 步骤2: 检查用户是否已被限制
-        block_check_result = self._check_user_block_status(user_id, current_time)
-        if block_check_result["is_abuse"]:
-            return block_check_result
-
-        # 步骤3: 初始化用户记录
-        self._init_user_records(user_id)
-
-        # 步骤4: 记录用户请求并清理过期记录
-        self._record_user_request(user_id, current_time)
-
-        # 步骤5: 执行异常检测规则
-        abuse_result = self._execute_abuse_detection_rules(user_id, current_time)
-        if abuse_result["is_abuse"]:
-            return abuse_result
-
-        # 步骤6: 更新用户统计信息
-        self._update_user_stats(user_id, current_time)
-
-        return {"is_abuse": False, "reason": "正常使用"}
-
-    def _execute_abuse_detection_rules(self, user_id, current_time):
-        """执行异常检测规则"""
-        try:
-            # 检测快速请求异常
-            rapid_request_result = self._detect_rapid_requests(user_id, current_time)
-            if rapid_request_result["is_abuse"]:
-                return rapid_request_result
-
-            # 检测连续请求异常
-            consecutive_request_result = self._detect_consecutive_requests(user_id, current_time)
-            if consecutive_request_result["is_abuse"]:
-                return consecutive_request_result
-
-            return {"is_abuse": False, "reason": "所有检测规则通过"}
-        except Exception as e:
-            self.logger.log_error("异常检测规则执行失败 - 用户 {}: {}", user_id, str(e))
-            return {"is_abuse": False, "reason": "规则检测异常，允许使用"}
-
-    def _cleanup_expired_notifications(self, current_time):
-        """清理过期通知记录（保留最近24小时的数据）"""
-        try:
-            notification_cutoff_time = current_time - 86400  # 24小时
-            self.notified_users = {
-                uid: t for uid, t in self.notified_users.items() if t > notification_cutoff_time
-            }
-            self.notified_admins = {
-                uid: t for uid, t in self.notified_admins.items() if t > notification_cutoff_time
-            }
-        except Exception as e:
-            self.logger.log_error("清理过期通知记录失败: {}", str(e))
-
-    def _check_user_block_status(self, user_id, current_time):
-        """检查用户是否已被限制"""
-        try:
-            if user_id in self.blocked_users:
-                block_info = self.blocked_users[user_id]
-                if current_time < block_info["block_until"]:
-                    return {
-                        "is_abuse": True,
-                        "reason": "用户已被限制",
-                        "block_until": block_info["block_until"],
-                        "original_reason": block_info["reason"],
-                    }
-                else:
-                    # 限制已过期，移除记录
-                    self._cleanup_expired_block(user_id)
-            return {"is_abuse": False, "reason": "用户未被限制"}
-        except Exception as e:
-            self.logger.log_error("检查用户限制状态失败 - 用户 {}: {}", user_id, str(e))
-            return {"is_abuse": False, "reason": "限制状态检查异常，允许使用"}
-
-    def _cleanup_expired_block(self, user_id):
-        """清理过期的用户限制记录"""
-        if user_id in self.blocked_users:
-            del self.blocked_users[user_id]
-        if user_id in self.abuse_records:
-            del self.abuse_records[user_id]
-        if user_id in self.abuse_stats:
-            del self.abuse_stats[user_id]
-
-    def _init_user_records(self, user_id):
-        """初始化用户记录"""
-        try:
-            if user_id not in self.abuse_records:
-                self.abuse_records[user_id] = []
-            if user_id not in self.abuse_stats:
-                self.abuse_stats[user_id] = {
-                    "last_request_time": 0,
-                    "consecutive_count": 0,
-                    "rapid_count": 0,
-                }
-        except Exception as e:
-            self.logger.log_error("初始化用户记录失败 - 用户 {}: {}", user_id, str(e))
-
-    def _record_user_request(self, user_id, current_time):
-        """记录用户请求并清理过期记录"""
-        try:
-            # 确保记录字典存在
-            if user_id not in self.abuse_records:
-                self._init_user_records(user_id)
-
-            # 记录当前请求
-            self.abuse_records[user_id].append(current_time)
-
-            # 清理过期记录（保留最近1小时的数据）
-            cutoff_time = current_time - 3600
-            self.abuse_records[user_id] = [
-                t for t in self.abuse_records[user_id] if t > cutoff_time
-            ]
-        except Exception as e:
-            self.logger.log_error("记录用户请求失败 - 用户 {}: {}", user_id, str(e))
-
-    def _detect_rapid_requests(self, user_id, current_time):
-        """检测快速请求异常"""
-        recent_requests = [
-            t for t in self.abuse_records[user_id]
-            if t > current_time - self.rapid_request_window
-        ]
-
-        if len(recent_requests) >= self.rapid_request_threshold:
-            return {
-                "is_abuse": True,
-                "reason": f"快速请求异常：{len(recent_requests)}次/{self.rapid_request_window}秒",
-                "type": "rapid_request",
-                "count": len(recent_requests),
-            }
-        return {"is_abuse": False, "reason": "快速请求正常"}
-
-    def _detect_consecutive_requests(self, user_id, current_time):
-        """检测连续请求异常"""
-        stats = self.abuse_stats[user_id]
-        time_since_last = (
-            current_time - stats["last_request_time"]
-            if stats["last_request_time"] > 0
-            else float("inf")
+    async def active_block(self, user_id: str, now_ts: float) -> BlockInfo | None:
+        """Return the effective block for a user, if any."""
+        row = await self._store.get_block(user_id, now_ts)
+        if row is None:
+            return None
+        return BlockInfo(
+            user_id=user_id,
+            block_until=float(row["block_until"]),
+            reason=str(row["reason"]),
+            duration=max(0.0, float(row["block_until"]) - now_ts),
         )
 
-        if time_since_last <= self.consecutive_request_window:
-            stats["consecutive_count"] += 1
-            if stats["consecutive_count"] >= self.consecutive_request_threshold:
-                return {
-                    "is_abuse": True,
-                    "reason": f"连续请求异常：{stats['consecutive_count']}次连续请求",
-                    "type": "consecutive_request",
-                    "count": stats["consecutive_count"],
-                }
-        else:
-            stats["consecutive_count"] = 1
+    async def block_user(
+        self, user_id: str, reason: str, duration: float, now_ts: float
+    ) -> BlockInfo:
+        """Persist one block and update in-memory abuse statistics."""
+        block_until = now_ts + max(1.0, float(duration))
+        await self._store.set_block(user_id, now_ts, block_until, reason)
+        state = self._states.get(user_id)
+        if state is not None:
+            state.total_abuse_count += 1
+            state.last_abuse_time = now_ts
+        return BlockInfo(
+            user_id=user_id,
+            block_until=block_until,
+            reason=reason,
+            duration=block_until - now_ts,
+        )
 
-        return {"is_abuse": False, "reason": "连续请求正常"}
+    async def unblock(self, user_id: str) -> bool:
+        """Admin action: remove a persisted block and reset the user's
+        in-memory detection windows, so an unblock gives a fresh start
+        instead of instantly re-triggering on the accumulated window."""
+        removed = await self._store.clear_block(user_id)
+        self._states.pop(user_id, None)
+        return removed
 
-    def _update_user_stats(self, user_id, current_time):
-        """更新用户统计信息"""
-        self.abuse_stats[user_id]["last_request_time"] = current_time
+    async def list_blocks(self) -> list[dict]:
+        """All effective blocks."""
+        return await self._store.list_blocks(time.time())
 
-    async def block_user_for_abuse(self, user_id, reason, duration=None):
-        """限制用户使用
+    async def user_stats(self, user_id: str) -> dict:
+        """In-memory abuse statistics for one user."""
+        state = self._states.get(user_id)
+        if state is None:
+            return {"total_abuse_count": 0, "last_abuse_time": 0.0}
+        return {
+            "total_abuse_count": state.total_abuse_count,
+            "last_abuse_time": state.last_abuse_time,
+        }
 
-        参数:
-            user_id: 用户ID
-            reason: 限制原因
-            duration: 限制时长（秒），默认使用配置值
+    # ------------------------------------------------------------------
+    # detection
+    # ------------------------------------------------------------------
 
-        返回:
-            dict: 包含限制信息的字典
+    async def observe(
+        self, user_id: str, settings: SecuritySettings, now_ts: float
+    ) -> AbuseVerdict:
+        """Record one request and run detection rules.
+
+        Detection failures never block: they return "no abuse" so a broken
+        detector cannot lock users out (enforcement of already-persisted
+        blocks happens in :meth:`active_block`, independent of this).
         """
         try:
-            user_id = str(user_id)
-            block_duration = duration or self.auto_block_duration
-            block_until = time.time() + block_duration
+            return self._observe_inner(user_id, settings, now_ts)
+        except Exception:  # noqa: BLE001 - detection must not deny requests
+            return AbuseVerdict(is_abuse=False, reason="检测过程异常，允许使用")
 
-            block_info = {
-                "block_until": block_until,
-                "reason": reason,
-                "blocked_at": time.time(),
-                "duration": block_duration,
-            }
+    def _observe_inner(
+        self, user_id: str, settings: SecuritySettings, now_ts: float
+    ) -> AbuseVerdict:
+        state = self._states.get(user_id)
+        if state is None:
+            state = _UserState()
+            self._states[user_id] = state
+            self._evict_overflow()
 
-            self.blocked_users[user_id] = block_info
+        # Record this request, keep at most one hour and a bounded count.
+        state.timestamps.append(now_ts)
+        cutoff = now_ts - 3600
+        while state.timestamps and state.timestamps[0] <= cutoff:
+            state.timestamps.popleft()
+        while len(state.timestamps) > _MAX_TIMESTAMPS_PER_USER:
+            state.timestamps.popleft()
 
-            self.logger.log_warning(
-                "用户 {} 因 {} 被限制使用 {} 秒", user_id, reason, block_duration
+        recent = [
+            ts for ts in state.timestamps if ts > now_ts - settings.rapid_request_window
+        ]
+        if len(recent) >= settings.rapid_request_threshold:
+            reason = f"快速请求异常：{len(recent)}次/{settings.rapid_request_window}秒"
+            return AbuseVerdict(True, reason, "rapid_request", len(recent))
+
+        gap = now_ts - state.last_request_time if state.last_request_time > 0 else None
+        if gap is not None and gap <= settings.consecutive_request_window:
+            state.consecutive_count += 1
+        else:
+            state.consecutive_count = 1
+        state.last_request_time = now_ts
+
+        if state.consecutive_count >= settings.consecutive_request_threshold:
+            reason = f"连续请求异常：{state.consecutive_count}次连续请求"
+            return AbuseVerdict(
+                True, reason, "consecutive_request", state.consecutive_count
             )
+        return AbuseVerdict(is_abuse=False, reason="正常使用")
 
-            return block_info
-        except Exception as e:
-            self.logger.log_error("限制用户失败: {}", str(e))
-            return None
-
-    def is_user_blocked(self, user_id):
-        """检查用户是否被限制"""
-        current_time = time.time()
-        if user_id in self.blocked_users:
-            block_info = self.blocked_users[user_id]
-            if current_time < block_info["block_until"]:
-                return True
-            else:
-                # 限制已过期，移除记录
-                self._cleanup_expired_block(user_id)
-        return False
+    def _evict_overflow(self) -> None:
+        """Keep the tracked-user map bounded (drop oldest first)."""
+        while len(self._states) > _MAX_TRACKED_USERS:
+            oldest = next(iter(self._states))
+            self._states.pop(oldest, None)

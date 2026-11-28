@@ -1,32 +1,4 @@
 {
-    "redis": {
-        "description": "Redis配置",
-        "type": "object",
-        "items": {
-            "host": {
-                "description": "Redis主机地址",
-                "type": "string",
-                "default": "localhost"
-            },
-            "port": {
-                "description": "Redis端口号",
-                "type": "int",
-                "default": 6379
-            },
-            "db": {
-                "description": "Redis数据库索引",
-                "type": "int",
-                "default": 0
-            },
-            "password": {
-                "description": "Redis访问密码",
-                "type": "string",
-                "default": "",
-                "secret": true,
-                "hint": "留空表示不使用密码认证；界面仅遮罩显示，配置文件仍保存明文。"
-            }
-        }
-    },
     "limits": {
         "description": "限制配置",
         "type": "object",
@@ -36,6 +8,20 @@
                 "type": "int",
                 "default": 20,
                 "group": "基础设置"
+            },
+            "daily_reset_time": {
+                "description": "每日重置时间",
+                "type": "string",
+                "default": "00:00",
+                "group": "基础设置",
+                "hint": "按 AstrBot 所在系统的本地时间重置，严格使用 HH:MM（24小时制），例如 00:00、06:00、12:30；可通过 /limit resettime get、set HH:MM、reset 查询、设置或恢复默认时间。修改后建议从下一周期生效。"
+            },
+            "skip_patterns": {
+                "description": "忽略处理的模式配置",
+                "type": "list",
+                "default": ["#", "*"],
+                "group": "基础设置",
+                "hint": "消息以这些格式开头时，将被拦截且不消耗次数（也不会调用模型）。"
             },
             "exempt_users": {
                 "description": "豁免用户ID列表",
@@ -51,6 +37,13 @@
                 "group": "用户设置",
                 "hint": "填写用户ID字符串；优先用户使用个人专属限额（未设置时使用默认限额），不使用群组专属限额，但仍受时间段限制并按群组模式计数。"
             },
+            "user_limits": {
+                "description": "特定用户限制",
+                "type": "text",
+                "default": "",
+                "group": "用户设置",
+                "hint": "格式为：用户ID:每日限制次数，一行一个（0 表示零额度，不是不限）\n示例：\n123456789:100\n987654321:50\n555666777:200"
+            },
             "group_limits": {
                 "description": "特定群组限制",
                 "type": "text",
@@ -65,33 +58,12 @@
                 "group": "群组设置",
                 "hint": "格式为：群组ID:模式(shared或individual)，一行一个\n示例：\n123456:shared\n789012:individual\n345678:shared"
             },
-            "user_limits": {
-                "description": "特定用户限制",
-                "type": "text",
-                "default": "",
-                "group": "用户设置",
-                "hint": "格式为：用户ID:每日限制次数，一行一个\n示例：\n123456789:100\n987654321:50\n555666777:200"
-            },
             "time_period_limits": {
                 "description": "时间段限制配置",
                 "type": "text",
                 "default": "",
                 "group": "时间段设置",
-                "hint": "格式为：开始时间-结束时间:限制次数:是否启用(true/false)，一行一个\n示例：\n09:00-12:00:10:true\n14:00-18:00:20:false\n20:00-23:00:15:true"
-            },
-            "skip_patterns": {
-                "description": "忽略处理的模式配置",
-                "type": "list",
-                "default": ["#", "*"],
-                "group": "基础设置",
-                "hint": "消息以这些格式开头时，将忽略它们（不会回复，不消耗次数）"
-            },
-            "daily_reset_time": {
-                "description": "每日重置时间",
-                "type": "string",
-                "default": "00:00",
-                "group": "基础设置",
-                "hint": "按 AstrBot 所在系统的本地时间重置，严格使用 HH:MM（24小时制），例如 00:00、06:00、12:30；可通过 /limit resettime get、set HH:MM、reset 查询、设置或恢复默认时间。"
+                "hint": "格式为：开始时间-结束时间:限制次数:是否启用(true/false)，一行一个；时段内使用时段额度（不再扣当日次数）\n示例：\n09:00-12:00:10:true\n14:00-18:00:20:false\n20:00-23:00:15:true"
             },
             "show_remaining_count": {
                 "description": "是否显示剩余次数",
@@ -114,40 +86,19 @@
                 "group": "消息设置",
                 "hint": "在使用状态查询中显示的自定义提示文本"
             },
-            "detailed_stats": {
-                "description": "是否记录详细统计数据",
+            "allow_normal_users_check_limit": {
+                "description": "允许普通用户查询使用限制",
                 "type": "bool",
                 "default": true,
-                "group": "统计设置",
-                "hint": "记录更详细的使用统计数据，包括小时级别的使用情况"
+                "group": "管理设置",
+                "hint": "允许普通用户使用/limit_status命令查询自己的使用限制；关闭后仅 AstrBot 管理员可查询。"
             },
             "stats_retention_days": {
                 "description": "统计数据保留天数",
                 "type": "int",
                 "default": 30,
                 "group": "统计设置",
-                "hint": "统计数据保留的天数，超过天数的数据将被自动清理"
-            },
-            "allow_normal_users_check_limit": {
-                "description": "允许普通用户查询使用限制",
-                "type": "bool",
-                "default": true,
-                "group": "管理设置",
-                "hint": "允许普通用户使用/limit_status命令查询自己的使用限制"
-            },
-            "redis_connection_pool_size": {
-                "description": "Redis连接池大小",
-                "type": "int",
-                "default": 10,
-                "group": "性能设置",
-                "hint": "Redis连接池的最大连接数，用于优化性能"
-            },
-            "cache_expire_time": {
-                "description": "缓存过期时间（秒）",
-                "type": "int",
-                "default": 3600,
-                "group": "性能设置",
-                "hint": "一些临时缓存数据的过期时间，单位为秒"
+                "hint": "用量历史（日/小时汇总与活跃身份）保留的天数，范围 1-365，超期数据分批清理；当日额度不受影响。"
             },
             "custom_messages": {
                 "description": "自定义提醒消息配置",
@@ -176,31 +127,31 @@
                         "description": "群组共享模式下使用次数为0时的提醒消息",
                         "type": "text",
                         "default": "本群组AI访问次数已达上限（{usage}/{limit}），请稍后再试或联系管理员提升限额。",
-                        "hint": "支持变量：{usage}（已使用次数）、{limit}（限制次数）、{remaining}（剩余次数）、{user_name}（用户名）、{group_name}（群组名）"
+                        "hint": "支持变量：{usage}、{limit}、{remaining}、{user_name}、{group_name}"
                     },
                     "zero_usage_group_individual_message": {
                         "description": "群组独立模式下使用次数为0时的提醒消息",
                         "type": "text",
                         "default": "您在本群组的AI访问次数已达上限（{usage}/{limit}），请稍后再试或联系管理员提升限额。",
-                        "hint": "支持变量：{usage}（已使用次数）、{limit}（限制次数）、{remaining}（剩余次数）、{user_name}（用户名）、{group_name}（群组名）"
+                        "hint": "支持变量：{usage}、{limit}、{remaining}、{user_name}、{group_name}"
                     },
                     "limit_status_private_message": {
                         "description": "私聊中/limit_status命令返回的消息模板",
                         "type": "text",
-                        "default": "👤 个人使用状态\n📊 今日已使用：{usage}/{limit} 次\n📈 {progress_bar}\n🎯 剩余次数：{remaining} 次\n\n💡 使用提示：{usage_tip}\n🔄 每日重置时间：{reset_time}",
-                        "hint": "支持变量：{usage}（已使用次数）、{limit}（限制次数）、{remaining}（剩余次数）、{progress_bar}（进度条）、{usage_tip}（使用提示）、{reset_time}（重置时间）"
+                        "default": "👤 个人使用状态\n📊 本期已使用：{usage}/{limit} 次\n📈 {progress_bar}\n🎯 剩余次数：{remaining} 次\n\n💡 使用提示：{usage_tip}\n🔄 每日重置时间：{reset_time}",
+                        "hint": "支持变量：{usage}、{limit}、{remaining}、{progress_bar}、{usage_tip}、{reset_time}"
                     },
                     "limit_status_group_shared_message": {
                         "description": "群组共享模式中/limit_status命令返回的消息模板",
                         "type": "text",
-                        "default": "👥 群组共享模式 - {limit_type}\n📊 今日已使用：{usage}/{limit} 次\n📈 {progress_bar}\n🎯 剩余次数：{remaining} 次\n\n💡 使用提示：{usage_tip}\n🔄 每日重置时间：{reset_time}",
-                        "hint": "支持变量：{usage}（已使用次数）、{limit}（限制次数）、{remaining}（剩余次数）、{progress_bar}（进度条）、{usage_tip}（使用提示）、{reset_time}（重置时间）、{limit_type}（限制类型）"
+                        "default": "👥 群组共享模式 - {limit_type}\n📊 本期已使用：{usage}/{limit} 次\n📈 {progress_bar}\n🎯 剩余次数：{remaining} 次\n\n💡 使用提示：{usage_tip}\n🔄 每日重置时间：{reset_time}",
+                        "hint": "支持变量：{usage}、{limit}、{remaining}、{progress_bar}、{usage_tip}、{reset_time}、{limit_type}"
                     },
                     "limit_status_group_individual_message": {
                         "description": "群组独立模式中/limit_status命令返回的消息模板",
                         "type": "text",
-                        "default": "👤 个人独立模式 - {limit_type}\n📊 今日已使用：{usage}/{limit} 次\n📈 {progress_bar}\n🎯 剩余次数：{remaining} 次\n\n💡 使用提示：{usage_tip}\n🔄 每日重置时间：{reset_time}",
-                        "hint": "支持变量：{usage}（已使用次数）、{limit}（限制次数）、{remaining}（剩余次数）、{progress_bar}（进度条）、{usage_tip}（使用提示）、{reset_time}（重置时间）、{limit_type}（限制类型）"
+                        "default": "👤 个人独立模式 - {limit_type}\n📊 本期已使用：{usage}/{limit} 次\n📈 {progress_bar}\n🎯 剩余次数：{remaining} 次\n\n💡 使用提示：{usage_tip}\n🔄 每日重置时间：{reset_time}",
+                        "hint": "支持变量：{usage}、{limit}、{remaining}、{progress_bar}、{usage_tip}、{reset_time}、{limit_type}"
                     },
                     "limit_status_exempt_message": {
                         "description": "豁免用户/limit_status命令返回的消息模板",
@@ -212,71 +163,9 @@
                         "description": "/limit_status命令中时间段限制信息的消息模板",
                         "type": "text",
                         "default": "⏰ 当前处于时间段限制：{start_time}-{end_time}\n📋 时间段限制：{time_period_limit} 次\n📊 时间段内已使用：{time_period_usage}/{time_period_limit} 次\n📈 {time_period_progress}\n🎯 时间段内剩余：{time_period_remaining} 次",
-                        "hint": "支持变量：{start_time}（开始时间）、{end_time}（结束时间）、{time_period_limit}（时间段限制）、{time_period_usage}（时间段内已使用）、{time_period_remaining}（时间段内剩余）、{time_period_progress}（时间段进度条）"
+                        "hint": "支持变量：{start_time}、{end_time}、{time_period_limit}、{time_period_usage}、{time_period_remaining}、{time_period_progress}"
                     }
                 }
-            }
-        }
-    },
-    "web_server": {
-        "description": "Web管理界面配置",
-        "type": "object",
-        "items": {
-            "host": {
-                "description": "Web服务器监听地址",
-                "type": "string",
-                "default": "127.0.0.1"
-            },
-            "port": {
-                "description": "Web服务器监听端口",
-                "type": "int",
-                "default": 10245
-            },
-            "debug": {
-                "description": "是否启用调试模式",
-                "type": "bool",
-                "default": false
-            },
-            "domain": {
-                "description": "自定义域名（用于生成访问链接）",
-                "type": "string",
-                "default": ""
-            },
-            "password": {
-                "description": "Web管理界面访问密码",
-                "type": "string",
-                "default": "limit",
-                "hint": "留空表示无需密码访问，生产环境请修改默认密码并设置强密码；界面仅遮罩显示，配置文件仍保存明文。",
-                "secret": true
-            }
-        }
-    },
-    "version_check": {
-        "description": "版本检查配置",
-        "type": "object",
-        "items": {
-            "enabled": {
-                "description": "是否启用版本检查功能",
-                "type": "bool",
-                "default": true
-            },
-            "check_interval": {
-                "description": "检查间隔（分钟）",
-                "type": "int",
-                "default": 60,
-                "hint": "每隔多少分钟检查一次新版本"
-            },
-            "admin_users": {
-                "description": "管理员用户ID列表（当前仅支持QQ）",
-                "type": "list",
-                "default": [],
-                "hint": "检测到新版本时通知的管理员用户ID，使用指令/sid查看ID"
-            },
-            "notification_message": {
-                "description": "新版本通知消息模板",
-                "type": "text",
-                "default": "AstrBot-每日限制插件 DailyLimit\n\n🚀 检测到新版本可用！\n📦 当前版本：{current_version}\n🆕 最新版本：{new_version}\n📝 更新内容：{update_content}\n🔗 下载地址：{download_url}\n\nCiallo～(∠・ω< )⌒★",
-                "hint": "支持变量：{current_version}（当前版本）、{new_version}（最新版本）、{update_content}（更新内容）、{download_url}（下载地址）"
             }
         }
     },
@@ -323,7 +212,7 @@
                 "type": "int",
                 "default": 300,
                 "group": "限制设置",
-                "hint": "检测到异常行为后自动限制的时长"
+                "hint": "检测到异常行为后自动限制的时长；关闭防刷不会清除已生效的限制。"
             },
             "admin_notification_enabled": {
                 "description": "检测到异常行为时通知管理员",
@@ -331,19 +220,20 @@
                 "default": true,
                 "group": "通知设置"
             },
-            "admin_users": {
-                "description": "管理员用户ID列表（当前仅支持QQ）",
+            "admin_notify": {
+                "description": "管理员通知会话（UMO）列表",
                 "type": "list",
                 "default": [],
                 "group": "通知设置",
-                "hint": "检测到异常行为时通知的管理员用户ID，使用指令/sid查看ID"
+                "_special": "umo",
+                "hint": "检测到异常行为时通知的会话列表；从 3.0 起按完整会话来源（平台:消息类型:会话ID）发送，不再猜测平台实例。"
             },
             "block_notification_template": {
                 "description": "用户限制通知消息模板",
                 "type": "text",
                 "default": "检测到异常使用行为，您已被临时限制使用{auto_block_duration}秒",
                 "group": "通知设置",
-                "hint": "支持变量：{auto_block_duration}（限制时长）"
+                "hint": "支持变量：{auto_block_duration}（限制时长）、{user_name}、{reason}、{remaining_time}"
             },
             "notification_cooldown": {
                 "description": "通知冷却时间（秒）",

@@ -515,8 +515,14 @@ jobs:
           # 复制核心插件文件
           cp main.py "$RELEASE_DIR/" && echo "- main.py" >> packaging_manifest.txt
 
-          # 复制 Web 服务器
-          [ -f "web_server.py" ] && cp web_server.py "$RELEASE_DIR/" && echo "- web_server.py" >> packaging_manifest.txt
+          # 复制核心包（rules/storage/quota/page 等，缺它插件无法加载）
+          cp -r core "$RELEASE_DIR/" && echo "- core/" >> packaging_manifest.txt
+
+          # 复制原生插件页面（宿主插件页入口）
+          cp -r views "$RELEASE_DIR/" && echo "- views/" >> packaging_manifest.txt
+
+          # 复制迁移导出工具（旧 Redis 数据 → 快照 JSON）
+          cp -r tools "$RELEASE_DIR/" && echo "- tools/" >> packaging_manifest.txt
 
           # 复制插件元数据
           cp metadata.yaml "$RELEASE_DIR/" && echo "- metadata.yaml" >> packaging_manifest.txt
@@ -524,16 +530,28 @@ jobs:
           # 复制依赖声明
           cp requirements.txt "$RELEASE_DIR/" && echo "- requirements.txt" >> packaging_manifest.txt
 
-          # 复制文档
+          # 复制文档与许可
           [ -f "README.md" ] && cp README.md "$RELEASE_DIR/" && echo "- README.md" >> packaging_manifest.txt
+          [ -f "CHANGELOG.md" ] && cp CHANGELOG.md "$RELEASE_DIR/" && echo "- CHANGELOG.md" >> packaging_manifest.txt
+          [ -f "LICENSE" ] && cp LICENSE "$RELEASE_DIR/" && echo "- LICENSE" >> packaging_manifest.txt
 
           # 复制配置模式（可选）
           [ -f "_conf_schema.json" ] && cp _conf_schema.json "$RELEASE_DIR/" && echo "- _conf_schema.json" >> packaging_manifest.txt
 
-          # 复制 Web 模板目录
-          if [ -d "templates" ]; then
-            cp -r templates "$RELEASE_DIR/" && echo "- templates/" >> packaging_manifest.txt
-          fi
+          # 复制 logo（可选）
+          [ -f "logo.png" ] && cp logo.png "$RELEASE_DIR/" && echo "- logo.png" >> packaging_manifest.txt
+
+          # 打包完整性断言：核心文件缺失时直接失败，禁止发布坏包
+          for required in main.py core/__init__.py core/storage.py core/quota.py \
+            core/rules.py core/page.py metadata.yaml requirements.txt \
+            _conf_schema.json views/dashboard/index.html views/dashboard/app.js \
+            views/dashboard/style.css; do
+            if [ ! -f "$RELEASE_DIR/$required" ]; then
+              echo "::error::发布包缺少必要文件: $required"
+              exit 1
+            fi
+          done
+          echo "- 完整性断言通过" >> packaging_manifest.txt
 
           # 创建压缩包
           echo "" >> packaging_manifest.txt
